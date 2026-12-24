@@ -249,7 +249,7 @@ enum RemoteDeckKey: String, CaseIterable, Identifiable {
     }
 }
 
-// 系统 alert 在点击动作时自动退出。独立编辑区保持焦点，连续输入直到教师主动关闭。
+// 发送后立即收起焦点并关闭编辑框，返回白板操控画面。
 @MainActor struct BoardRemoteEditor: View {
     let send: (Data) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -273,7 +273,8 @@ enum RemoteDeckKey: String, CaseIterable, Identifiable {
                             guard let packet = RemotePacket.text(draft) else { return }
                             send(packet)
                             draft = ""
-                            focused = true
+                            focused = false
+                            dismiss()
                         }.disabled(draft.utf8.count > 400 || RemotePacket.text(draft) == nil)
                     }
                 }

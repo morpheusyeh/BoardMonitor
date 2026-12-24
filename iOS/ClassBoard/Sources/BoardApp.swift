@@ -7834,19 +7834,62 @@ private struct BoardHelp: View {
                     }
                 }
                 if hold == 5 {
-                    HStack {
-                        Text(boardString("自定义时长（秒）"))
-                        Spacer()
-                        TextField("60", value: $customHoldSec, format: .number)
-                            .keyboardType(.numberPad)
-                            .multilineTextAlignment(.trailing)
-                            .frame(width: 78)
-                            .onChange(of: customHoldSec) { val in
-                                if val < 1 { customHoldSec = 1 }
-                                else if val > 86400 { customHoldSec = 86400 }
+                    let total = min(86400, max(1, customHoldSec))
+                    let ch = total / 3600
+                    let cm = (total % 3600) / 60
+                    let cs = total % 60
+                    // 三列原生滚轮选择时/分/秒（1 秒至 24 小时），选满 24 小时锁定分、秒为 0。
+                    HStack(spacing: 0) {
+                        Picker(boardString("时"), selection: Binding(
+                            get: { ch },
+                            set: { v in
+                                let nh = min(24, max(0, v))
+                                customHoldSec = nh >= 24 ? 86400 : max(1, nh * 3600 + cm * 60 + cs)
                             }
-                        Stepper("", value: $customHoldSec, in: 1...86400, step: 10).labelsHidden()
+                        )) {
+                            ForEach(0...24, id: \.self) { h in
+                                Text("\(h) \(boardString("时"))").monospacedDigit().tag(h)
+                            }
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+
+                        Picker(boardString("分"), selection: Binding(
+                            get: { cm },
+                            set: { v in
+                                let nm = ch >= 24 ? 0 : min(59, max(0, v))
+                                customHoldSec = ch >= 24 ? 86400 : max(1, ch * 3600 + nm * 60 + cs)
+                            }
+                        )) {
+                            ForEach(0...59, id: \.self) { m in
+                                Text("\(m) \(boardString("分"))").monospacedDigit().tag(m)
+                            }
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .disabled(ch >= 24)
+                        .opacity(ch >= 24 ? 0.38 : 1)
+
+                        Picker(boardString("秒"), selection: Binding(
+                            get: { cs },
+                            set: { v in
+                                let ns = ch >= 24 ? 0 : min(59, max(0, v))
+                                customHoldSec = ch >= 24 ? 86400 : max(1, ch * 3600 + cm * 60 + ns)
+                            }
+                        )) {
+                            ForEach(0...59, id: \.self) { s in
+                                Text("\(s) \(boardString("秒"))").monospacedDigit().tag(s)
+                            }
+                        }
+                        .pickerStyle(.wheel)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                        .disabled(ch >= 24)
+                        .opacity(ch >= 24 ? 0.38 : 1)
                     }
+                    .frame(height: 140)
                 }
                 Toggle(boardString("同时朗读"),isOn:$speak)
                 if speak && plain { ReadCountPicker(count:$count) }
