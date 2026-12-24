@@ -6370,6 +6370,7 @@ struct BoardStatusEvent: Identifiable, Hashable {
     @State private var busy = false
     @State private var loadingEvents = false
     @State private var events: [BoardStatusEvent] = []
+    @State private var showAllEvents = false
     @State private var statusMessage = ""
 
     private static let timeFormatter: DateFormatter = {
@@ -6391,13 +6392,16 @@ struct BoardStatusEvent: Identifiable, Hashable {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button {
-                    Task { await loadEvents() }
+                    Task {
+                        if !loaded { await updateNotify("status") }
+                        await loadEvents()
+                    }
                 } label: {
                     Label(boardString("刷新"), systemImage: "arrow.clockwise")
                         .font(.footnote)
                 }
                 .buttonStyle(.borderless)
-                .disabled(loadingEvents)
+                .disabled(loadingEvents || busy)
             }
             if loadingEvents && events.isEmpty {
                 ProgressView()
@@ -6406,7 +6410,8 @@ struct BoardStatusEvent: Identifiable, Hashable {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             } else {
-                ForEach(events) { ev in
+                let shown = showAllEvents ? events : Array(events.prefix(8))
+                ForEach(shown) { ev in
                     HStack(spacing: 8) {
                         Circle()
                             .fill(ev.online ? Color.green : Color.secondary.opacity(0.6))
@@ -6422,6 +6427,15 @@ struct BoardStatusEvent: Identifiable, Hashable {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                }
+                if events.count > 8 {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { showAllEvents.toggle() }
+                    } label: {
+                        Text(showAllEvents ? boardString("收起记录") : String(format: boardString("展开全部（共 %d 条）"), events.count))
+                            .font(.footnote)
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
             if !statusMessage.isEmpty {

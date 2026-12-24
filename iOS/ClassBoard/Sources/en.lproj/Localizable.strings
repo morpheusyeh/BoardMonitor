@@ -755,6 +755,8 @@
 "暂无上线或下线记录" = "No online or offline events yet";
 "无法读取白板状态通知。" = "Could not load board status notifications.";
 "无法读取或保存白板状态通知设置。" = "Could not load or save board status notification settings.";
+"收起记录" = "Show less";
+"展开全部（共 %d 条）" = "Show all (%d)";
 "加好友" = "Add friend";
 "教师对话" = "Teachers";
 "班级对话" = "Classrooms";
