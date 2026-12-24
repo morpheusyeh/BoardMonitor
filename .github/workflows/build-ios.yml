@@ -1,0 +1,35 @@
+# 两个 macOS 运行环境使用相同的真机目标。切换构建机不改变个人侧载的签名方式。
+name: Build personal iPhone IPA
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        description: GitHub-hosted macOS runner
+        default: macos-15
+        options:
+          - macos-15
+          - macos-26
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    defaults:
+      run:
+        working-directory: iOS
+    steps:
+      - uses: actions/checkout@v5
+      - name: Compile for iPhone
+        run: |
+          set -eu
+          xcodebuild -project ClassBoard/ClassBoard.xcodeproj -scheme ClassBoard -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir -p Payload
+          ditto build/Build/Products/Release-iphoneos/ClassBoard.app Payload/ClassBoard.app
+          zip -qry ClassBoardTeacher.ipa Payload
+          unzip -tq ClassBoardTeacher.ipa
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ClassBoardTeacher-personal
+          path: iOS/ClassBoardTeacher.ipa
+          if-no-files-found: error

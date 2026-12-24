@@ -1,0 +1,7 @@
+"CFBundleDisplayName" = "ClassroomWhiteboard";
+"NSCameraUsageDescription" = "Scan classroom QR codes and take photos to send to the whiteboard.";
+"NSMicrophoneUsageDescription" = "Record classroom audio, use dictation, and speak on live calls.";
+"NSSpeechRecognitionUsageDescription" = "Turn speech into classroom notices and replies.";
+"NSPhotoLibraryAddUsageDescription" = "Save images received from the whiteboard to Photos.";
+"NSLocalNetworkUsageDescription" = "Connect to a whiteboard on your local network.";
+"NSPhotoLibraryUsageDescription" = "Choose images to display on the whiteboard.";
