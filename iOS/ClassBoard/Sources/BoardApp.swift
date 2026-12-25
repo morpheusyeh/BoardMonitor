@@ -3862,7 +3862,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         if let noticeClose { noticeClose() } else { dismiss() }
     }
     @Environment(\.dismiss) private var dismiss
-    private struct ClassroomInbox: Identifiable {
+    struct ClassroomInbox: Identifiable {
         let source: Connection
         var entries: [InboxEntry]?
         var replies: [InboxReplyRecord]?
@@ -3908,7 +3908,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         }
     }
 
-    private enum ConversationMessage: Identifiable {
+    enum ConversationMessage: Identifiable {
         case received(InboxEntry)
         case sent(InboxReplyRecord)
 
@@ -4846,7 +4846,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     composer.disabled(preparingAttachment).zIndex(1)
                 }
             }
-            .background(InboxView.tgCanvas(scheme).ignoresSafeArea())
+            .background(NativeInbox.tgCanvas(scheme).ignoresSafeArea())
             .boardBar()
             .navigationTitle(classroom?.source.label ?? boardString("班级对话"))
             .navigationBarTitleDisplayMode(.inline)
@@ -5210,7 +5210,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         mediaButtons(for: message)
                     }
                     .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(message.outgoing ? InboxView.tgOutgoing(scheme) : InboxView.tgIncoming(scheme),
+                    .background(message.outgoing ? NativeInbox.tgOutgoing(scheme) : NativeInbox.tgIncoming(scheme),
                                 in: RoundedRectangle(cornerRadius: 14))
                     .contentShape(RoundedRectangle(cornerRadius: 14))
                     .contextMenu {
@@ -6090,9 +6090,9 @@ private enum InboxLocalCache {
         try? data.write(to: url, options: .atomic)
     }
 
-    static func load(for room: Connection) -> (classrooms: [ClassroomInbox], dmPeers: [TeacherDMPeer]) {
+    static func load(for room: Connection) -> (classrooms: [NativeInbox.ClassroomInbox], dmPeers: [TeacherDMPeer]) {
         let snap = readSnapshot(for: room)
-        let rooms: [ClassroomInbox] = snap.classrooms.compactMap { c in
+        let rooms: [NativeInbox.ClassroomInbox] = snap.classrooms.compactMap { c in
             guard let url = URL(string: c.base) else { return nil }
             let conn = Connection(base: url, pin: "", token: room.token, name: c.name, alias: c.alias)
             let entries = c.entries.map {
@@ -6104,7 +6104,7 @@ private enum InboxLocalCache {
                                  fullScreen: $0.fullScreen, readAt: $0.readAt,
                                  text: $0.text, mine: $0.mine, media: $0.media?.toRef())
             }
-            return ClassroomInbox(source: conn, entries: entries, replies: replies, stamp: c.stamp)
+            return NativeInbox.ClassroomInbox(source: conn, entries: entries, replies: replies, stamp: c.stamp)
         }
         let peers = snap.dmPeers.map {
             TeacherDMPeer(id: $0.id, name: $0.name, latestSeq: $0.latestSeq, latestInSeq: $0.latestInSeq,
@@ -6114,7 +6114,7 @@ private enum InboxLocalCache {
         return (rooms, peers)
     }
 
-    static func save(for room: Connection, classrooms: [ClassroomInbox], dmPeers: [TeacherDMPeer]) {
+    static func save(for room: Connection, classrooms: [NativeInbox.ClassroomInbox], dmPeers: [TeacherDMPeer]) {
         var snap = readSnapshot(for: room)
         snap.classrooms = classrooms.map { c in
             let entries = (c.entries ?? []).prefix(120).map {
