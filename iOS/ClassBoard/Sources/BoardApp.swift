@@ -2807,6 +2807,7 @@ private struct InboxEntry: Identifiable {
     let text: String
     let hasImage: Bool
     var media: ChatMediaRef? = nil
+    var broadcast: Bool = false
     var roomLabel: String { source.label }
 }
 
@@ -3250,13 +3251,15 @@ private extension BoardControl {
     func inboxEntries(for room: Connection, after: Int64 = 0, firstPage: Bool = false, cursor: Int64? = nil) async throws -> [InboxEntry] {
         let raw = try await historyPages(room, "inbox", "media", after: after, firstPage: firstPage, cursor: cursor)
         return raw.split(separator: "\n").compactMap { row in
-            let fields = row.split(separator: "\t", maxSplits: 3, omittingEmptySubsequences: false)
+            let fields = row.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false)
             guard fields.count >= 3, let id = Int64(fields[0]), id > 0,
                   let time = Double(fields[1]), time.isFinite else { return nil }
-            let media = fields.count == 4 ? ChatMediaRef.parse(fields[3]) : nil
-            let hasImage = (fields.count == 4 && fields[3] == "image") || media?.kind == "image"
+            let tag = fields.count >= 4 ? fields[3] : ""
+            let media = tag.isEmpty ? nil : ChatMediaRef.parse(tag)
+            let hasImage = tag == "image" || media?.kind == "image"
+            let broadcast = fields.count >= 5 && fields[4] == "1"
             return InboxEntry(id: id, source: room, date: Date(timeIntervalSince1970: time),
-                              text: String(fields[2]), hasImage: hasImage, media: media)
+                              text: String(fields[2]), hasImage: hasImage, media: media, broadcast: broadcast)
         }
     }
 
@@ -4019,6 +4022,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         } else {
                             ForEach(dmPeers) { peer in
                                 NavigationLink(value: InboxRoute.dm(peer.id, peer.name)) { dmPeerRow(peer) }
+                                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                             }
                         }
                     }
@@ -4031,6 +4035,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         }
                         ForEach(Self.sortClassrooms(classrooms)) { group in
                             NavigationLink(value: InboxRoute.room(group.id)) { classroomRow(group) }
+                                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
                         }
                     }
                 }
@@ -4065,8 +4070,16 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button(boardString("完成")) { closeInbox() } } }
             .refreshable { await refresh() }
         }
-        // 在导航栈上监听授权变化，打开的班级由对话页自行维护分页。
-        .task { await refresh(); await pollClassList() }
+        // 在导航栈上监听授权变化，优先从本机缓存秒开列表与记录，再静默同步增量。
+        .task {
+            if classrooms.isEmpty && dmPeers.isEmpty {
+                let cached = InboxLocalCache.load(for: room)
+                if !cached.classrooms.isEmpty { classrooms = cached.classrooms; loading = false }
+                if !cached.dmPeers.isEmpty { dmPeers = cached.dmPeers; loading = false }
+            }
+            await refresh()
+            await pollClassList()
+        }
         .sheet(isPresented: $showFriendsSheet) {
             TeacherFriendsSheet(board: board, room: room) {
                 Task { if let list = try? await board.dmPeers(for: room) { dmPeers = list } }
@@ -4080,6 +4093,20 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             Button(boardString("删除"), role: .destructive) { Task { await delete(entry) } }
             Button(boardString("取消"), role: .cancel) {}
         } message: { _ in Text(boardString("消息将从当前学校账号的收件箱移除。")) }
+    }
+
+    // Telegram 风格聊天室配色（浅色：淡蓝绿画布 + 淡绿发出 + 纯白收到；深色：深海蓝画布 + 蓝绿发出 + 深灰蓝收到）。
+    private static func tgCanvas(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 14/255, green: 22/255, blue: 33/255)
+                        : Color(red: 230/255, green: 238/255, blue: 244/255)
+    }
+    private static func tgOutgoing(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 43/255, green: 82/255, blue: 120/255)
+                        : Color(red: 239/255, green: 253/255, blue: 222/255)
+    }
+    private static func tgIncoming(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color(red: 24/255, green: 37/255, blue: 51/255)
+                        : Color.white
     }
 
     private func pollClassList() async {
@@ -4116,44 +4143,64 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     else { classrooms.append(group) }
                     error = ""
                 }
+                InboxLocalCache.save(for: room, classrooms: classrooms, dmPeers: dmPeers)
             } catch is CancellationError { return }
             catch { continue }
         }
     }
 
+    private static func compactRowTime(_ date: Date) -> String {
+        if Calendar.current.isDateInToday(date) {
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        let fmt = DateFormatter()
+        fmt.dateFormat = "M/d HH:mm"
+        return fmt.string(from: date)
+    }
+
     private func dmPeerRow(_ peer: TeacherDMPeer) -> some View {
         let isUnread = peer.unread(origin: room.serverOrigin)
-        return VStack(alignment: .leading, spacing: 5) {
-            Text(peer.name).font(.headline)
-            if let date = peer.latestDate, !peer.latestPreview.isEmpty {
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(peer.name).font(.headline).lineLimit(1)
+                Spacer(minLength: 4)
+                if let date = peer.latestDate, !peer.latestPreview.isEmpty {
+                    Text(Self.compactRowTime(date)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if peer.latestDate != nil && !peer.latestPreview.isEmpty {
                 Text(peer.latestPreview).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
-                Text(date.formatted()).font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(boardString("开始教师对话")).font(.subheadline).foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 5)
-        .padding(.leading, 15)
+        .padding(.vertical, 2)
+        .padding(.leading, 14)
         .overlay(alignment: .topLeading) {
-            if isUnread { Circle().fill(Color.red).frame(width: 9, height: 9).padding(.top, 5) }
+            if isUnread { Circle().fill(Color.red).frame(width: 8, height: 8).padding(.top, 5) }
         }
         .accessibilityValue(isUnread ? boardString("未读") : "")
     }
 
     private func classroomRow(_ group: ClassroomInbox) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text(group.source.label).font(.headline)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(group.source.label).font(.headline).lineLimit(1)
+                Spacer(minLength: 4)
+                if let latest = group.conversation.last {
+                    Text(Self.compactRowTime(latest.date)).font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if let latest = group.conversation.last {
                 Text(latest.text).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
-                Text(latest.date.formatted()).font(.caption).foregroundStyle(.secondary)
             } else {
                 Text(boardString("打开历史对话")).font(.subheadline).foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 5)
-        .padding(.leading, 15)
+        .padding(.vertical, 2)
+        .padding(.leading, 14)
         .overlay(alignment: .topLeading) {
-            if group.unread { Circle().fill(Color.red).frame(width: 9, height: 9).padding(.top, 5) }
+            if group.unread { Circle().fill(Color.red).frame(width: 8, height: 8).padding(.top, 5) }
         }
         .accessibilityValue(group.unread ? boardString("未读") : "")
     }
@@ -4213,6 +4260,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         @State private var attempt: InboxReplyAttempt?
         @State private var fullScreen = false
         @AppStorage("teacher.chat.alerts") private var alertFlags = 0
+        @AppStorage("appearance.chatFont") private var chatFontSize: Double = 18
+        @State private var showPlusAttachments = false
         @State private var sending = false
         @State private var uploadNote = ""
         @State private var pickedChatPhoto: PhotosPickerItem?
@@ -4443,6 +4492,9 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                                                 duration: duration, fileURL: fileURL, fileSize: fileSize,
                                                 caption: captionText, flags: flags) { pct in
                     uploadNote = boardString("正在上传… %d%%", pct)
+                }
+                if kind == "voice" || kind == "file" {
+                    SentLocalArchive.recordFile(kind: kind, target: source.label, filename: filename, sourceURL: fileURL, duration: duration, caption: captionText)
                 }
                 if !captionText.isEmpty {
                     clearSentDraft(captionText, source: source)
@@ -4794,7 +4846,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     composer.disabled(preparingAttachment).zIndex(1)
                 }
             }
-            .background { BoardBackdrop() }
+            .background(InboxView.tgCanvas(scheme).ignoresSafeArea())
             .boardBar()
             .navigationTitle(classroom?.source.label ?? boardString("班级对话"))
             .navigationBarTitleDisplayMode(.inline)
@@ -4897,7 +4949,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
 
         private var composer: some View {
             let canSend = !(sending || dictation.listening || voice.recording || InboxReplyAttempt.body(draft).isEmpty || draft.utf16.count > 300)
-            return VStack(alignment: .leading, spacing: 8) {
+            return VStack(alignment: .leading, spacing: 5) {
                 if let quoted {
                     HStack(spacing: 6) {
                         Text(boardString("引用 #%@ · %@", String(quoted.id), quoted.text))
@@ -4915,7 +4967,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         .disabled(sending)
                     }
                 }
-                // 工具区采用不横滑的两行对称无气泡布局：上行模式与关窗左右对齐，下行三项附件均匀排布。
+                // 发图片/发语音/发文件收进「+」按钮，点击展开紧凑工具栏；减少输入区周围空白。
                 if voice.recording {
                     HStack(spacing: 12) {
                         Button {
@@ -4952,54 +5004,83 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                             .id(room.base).disabled(sending)
                         }
                     }
-                    HStack(spacing: 0) {
-                        Button {
-                            dismissKeyboard()
-                            status = ""
-                            voice.startRecording(onAutoFinish: { url, sec in
-                                prepareReview("voice", "voice.wav", sec, url)
-                            }, onError: { msg in
-                                statusTone = .error; status = msg
-                            })
-                        } label: {
-                            Label(boardString("发语音"), systemImage: "waveform")
+                    if showPlusAttachments {
+                        HStack(spacing: 8) {
+                            PhotosPicker(selection: $pickedChatPhoto, matching: .images) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "photo.on.rectangle")
+                                    Text(boardString("发图片"))
+                                }
                                 .font(.subheadline.weight(.medium)).foregroundStyle(.tint)
                                 .lineLimit(1).minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity, minHeight: 30)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(sending || dictation.listening)
-                        PhotosPicker(selection: $pickedChatPhoto, matching: .images) {
-                            Label(boardString("发图片"), systemImage: "photo.on.rectangle")
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sending || dictation.listening)
+                            Button {
+                                showPlusAttachments = false
+                                dismissKeyboard()
+                                status = ""
+                                voice.startRecording(onAutoFinish: { url, sec in
+                                    prepareReview("voice", "voice.wav", sec, url)
+                                }, onError: { msg in
+                                    statusTone = .error; status = msg
+                                })
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "waveform")
+                                    Text(boardString("发语音"))
+                                }
                                 .font(.subheadline.weight(.medium)).foregroundStyle(.tint)
                                 .lineLimit(1).minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity, minHeight: 30)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(sending || dictation.listening)
-                        Button {
-                            dismissKeyboard()
-                            pickingChatFile = true
-                        } label: {
-                            Label(boardString("发文件"), systemImage: "paperclip")
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sending || dictation.listening)
+                            Button {
+                                showPlusAttachments = false
+                                dismissKeyboard()
+                                pickingChatFile = true
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "paperclip")
+                                    Text(boardString("发文件"))
+                                }
                                 .font(.subheadline.weight(.medium)).foregroundStyle(.tint)
                                 .lineLimit(1).minimumScaleFactor(0.85)
-                                .frame(maxWidth: .infinity, minHeight: 30)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(sending || dictation.listening)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(sending || dictation.listening)
+                        .padding(.vertical, 2)
                     }
                 }
-                // 麦克风、输入框与发送按钮使用无额外位移的统一按钮样式，确保键盘收回时同步平稳下落。
-                HStack(alignment: .bottom, spacing: 8) {
+                // 左侧「+」与听写按钮、中间紧凑输入框、右侧发送按钮。
+                HStack(alignment: .bottom, spacing: 6) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) { showPlusAttachments.toggle() }
+                    } label: {
+                        Image(systemName: showPlusAttachments ? "xmark.circle.fill" : "plus.circle.fill")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 32, height: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(boardString("更多附件"))
+                    .disabled(sending || voice.recording)
                     Button {
                         dismissKeyboard()
                         dictation.toggle { editDraft(TeacherDictation.appended($0, to: draft, limit: 300)) }
                     } label: {
                         Image(systemName: dictation.listening ? "mic.fill" : "mic")
-                            .font(.title3.weight(.medium))
+                            .font(.body.weight(.medium))
                             .foregroundStyle(dictation.listening ? Color.red : Color.accentColor)
-                            .frame(width: 36, height: 38)
+                            .frame(width: 28, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -5008,16 +5089,17 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     ZStack(alignment: .bottomTrailing) {
                         TextField(target == nil ? boardString("输入消息（主动发往白板）") : boardString("输入回复"),
                                   text: Binding(get: { draft }, set: { value in editDraft(value) }), axis: .vertical)
+                            .font(.system(size: chatFontSize))
                             .lineLimit(1...4)
-                            .padding(.horizontal, 12).padding(.vertical, 9)
-                            .padding(.trailing, draft.isEmpty ? 0 : 42)
-                            .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .padding(.trailing, draft.isEmpty ? 0 : 40)
+                            .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .focused($editing).disabled(sending || voice.recording)
                         if !draft.isEmpty {
                             Text("\(draft.utf16.count)/300")
                                 .font(.caption2).monospacedDigit()
                                 .foregroundStyle(draft.utf16.count > 300 ? Color.red : Color.secondary)
-                                .padding(.trailing, 8).padding(.bottom, 7)
+                                .padding(.trailing, 7).padding(.bottom, 5)
                                 .allowsHitTesting(false)
                         }
                     }
@@ -5028,8 +5110,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         Image(systemName: "paperplane.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color.white)
-                            .frame(width: 42, height: 38)
-                            .background(family.action.opacity(canSend ? 1 : 0.42), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .frame(width: 36, height: 34)
+                            .background(family.action.opacity(canSend ? 1 : 0.42), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(fullScreen ? boardString("发送全屏回复") : boardString("发送回复"))
@@ -5045,7 +5127,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     Text(status).font(.caption).foregroundStyle(statusTone.color(scheme))
                 }
             }
-            .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
+            .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 10)
             .background { BoardActionBar() }
             .boardGeometryGroup()
         }
@@ -5112,17 +5194,23 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             HStack(alignment: .top, spacing: 0) {
                 if message.outgoing { Spacer(minLength: 38) }
                 VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 2) {
-                    Text(boardString(message.outgoing ? "已发送" : "收到") + " · " + message.date.formatted())
+                    let isGroup: Bool = {
+                        if case .received(let entry) = message { return entry.broadcast }
+                        return false
+                    }()
+                    Text(boardString(message.outgoing ? "已发送" : "收到") + " · " + message.date.formatted()
+                         + (isGroup ? " · " + boardString("群消息") : ""))
                         .font(.caption2).foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
                         if !message.text.isEmpty {
                             MessageBodyText(text: message.text, allowContextMenu: false)
+                                .font(.system(size: chatFontSize))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         mediaButtons(for: message)
                     }
-                    .padding(.horizontal, 11).padding(.vertical, 4)
-                    .background(message.outgoing ? family.tint(scheme).opacity(0.18) : BoardPalette.surface,
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(message.outgoing ? InboxView.tgOutgoing(scheme) : InboxView.tgIncoming(scheme),
                                 in: RoundedRectangle(cornerRadius: 14))
                     .contentShape(RoundedRectangle(cornerRadius: 14))
                     .contextMenu {
@@ -5215,6 +5303,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             }
             guard version == historyVersion, session == room.token else { return }
             classrooms = groups
+            InboxLocalCache.save(for: room, classrooms: classrooms, dmPeers: dmPeers)
             // 仅首次有效授权快照可以自动进对话，用户返回列表后刷新不得再次跳转。
             if noticeClose != nil && !routedNotice && !Task.isCancelled {
                 routedNotice = true
@@ -5454,6 +5543,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             guard !Task.isCancelled else { return }
             messages = list
             loading = false
+            InboxLocalCache.saveDM(for: room, peerID: peerID, messages: list)
             await markSeenAndRead()
         } catch {
             if !Task.isCancelled {
@@ -5475,6 +5565,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             defer { sending = false }
             do {
                 _ = try await board.dmSend(for: room, peerID: peerID, quoteSeq: q, nonce: nonce, text: body)
+                SentLocalArchive.recordText(target: peerName, text: body)
                 draft = ""
                 quoted = nil
                 status = ""
@@ -5504,6 +5595,9 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                 try await board.dmUploadMedia(for: room, peerID: peerID, quoteSeq: q, kind: kind, filename: filename,
                                               duration: duration, fileURL: fileURL, fileSize: size, caption: cap) { pct in
                     uploadNote = boardString("正在上传 %d%%…", pct)
+                }
+                if kind == "voice" || kind == "file" {
+                    SentLocalArchive.recordFile(kind: kind, target: peerName, filename: filename, sourceURL: fileURL, duration: duration, caption: cap)
                 }
                 draft = ""
                 quoted = nil
@@ -5537,6 +5631,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         }
     }
 
+    @AppStorage("appearance.chatFont") private var chatFontSize: Double = 18
+    @State private var showDMPlus = false
     @State private var lastAnchoredDM: Int64?
 
     var body: some View {
@@ -5554,8 +5650,9 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         }
                         Color.clear.frame(height: 1).id("dm-bottom")
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .padding(.horizontal, 16).padding(.vertical, 12)
                 }
+                .background(scheme == .dark ? Color(red: 14/255, green: 22/255, blue: 33/255) : Color(red: 230/255, green: 238/255, blue: 244/255))
                 .boardBottomAnchoredScroll()
                 .scrollDismissesKeyboard(.interactively)
                 .onChange(of: ordered.last?.id) { latest in
@@ -5597,6 +5694,11 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             }
         }
         .task {
+            let cached = InboxLocalCache.loadDM(for: room, peerID: peerID)
+            if !cached.isEmpty {
+                messages = cached
+                loading = false
+            }
             await loadHistory()
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
@@ -5758,11 +5860,13 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         }
                     }
                     if !msg.text.isEmpty {
-                        Text(msg.text).font(.body).fixedSize(horizontal: false, vertical: true)
+                        Text(msg.text).font(.system(size: chatFontSize)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                .padding(.horizontal, 11).padding(.vertical, 4)
-                .background(msg.outgoing ? family.action.opacity(scheme == .dark ? 0.28 : 0.16) : Color.secondary.opacity(scheme == .dark ? 0.24 : 0.12),
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .background(msg.outgoing
+                            ? (scheme == .dark ? Color(red: 43/255, green: 82/255, blue: 120/255) : Color(red: 239/255, green: 253/255, blue: 222/255))
+                            : (scheme == .dark ? Color(red: 24/255, green: 37/255, blue: 51/255) : Color.white),
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .contextMenu {
                     Button { quoted = msg } label: { Label(boardString("引用"), systemImage: "quote.bubble") }
@@ -5821,37 +5925,360 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     Spacer(minLength: 0)
                 }
             } else {
-                HStack(spacing: 8) {
-                    PhotosPicker(selection: $pickedPhoto, matching: .images) {
-                        Image(systemName: "photo").frame(width: 30, height: 30)
-                    }.disabled(sending || dictation.listening)
+                if showDMPlus {
+                    HStack(spacing: 8) {
+                        PhotosPicker(selection: $pickedPhoto, matching: .images) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "photo.on.rectangle")
+                                Text(boardString("发图片"))
+                            }
+                            .font(.subheadline.weight(.medium)).foregroundStyle(.tint)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sending || dictation.listening)
+                        Button {
+                            showDMPlus = false
+                            editing = false; status = ""
+                            voice.startRecording(onAutoFinish: { url, sec in
+                                prepareDMReview(kind: "voice", filename: "voice.wav", duration: sec, url: url, cleanup: url)
+                            }, onError: { statusTone = .error; status = $0 })
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "waveform")
+                                Text(boardString("发语音"))
+                            }
+                            .font(.subheadline.weight(.medium)).foregroundStyle(.tint)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sending || dictation.listening)
+                        Button {
+                            showDMPlus = false
+                            editing = false; pickingFile = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "paperclip")
+                                Text(boardString("发文件"))
+                            }
+                            .font(.subheadline.weight(.medium)).foregroundStyle(.tint)
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(sending || dictation.listening)
+                    }
+                    .padding(.vertical, 2)
+                }
+                HStack(alignment: .bottom, spacing: 6) {
                     Button {
-                        editing = false; status = ""
-                        voice.startRecording(onAutoFinish: { url, sec in
-                            prepareDMReview(kind: "voice", filename: "voice.wav", duration: sec, url: url, cleanup: url)
-                        }, onError: { statusTone = .error; status = $0 })
+                        withAnimation(.easeOut(duration: 0.16)) { showDMPlus.toggle() }
                     } label: {
-                        Image(systemName: "waveform").foregroundStyle(Color.accentColor).frame(width: 30, height: 30)
-                    }.disabled(sending || dictation.listening)
-                    Button { editing = false; pickingFile = true } label: {
-                        Image(systemName: "paperclip").frame(width: 30, height: 30)
-                    }.disabled(sending || dictation.listening)
+                        Image(systemName: showDMPlus ? "xmark.circle.fill" : "plus.circle.fill")
+                            .font(.title3.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 32, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sending || dictation.listening)
                     Button {
                         editing = false
                         dictation.toggle { draft = TeacherDictation.appended($0, to: draft, limit: 1000) }
                     } label: {
                         Image(systemName: dictation.listening ? "mic.fill" : "mic").foregroundStyle(dictation.listening ? .red : .accentColor)
-                            .frame(width: 30, height: 30)
-                    }.disabled(sending)
+                            .frame(width: 28, height: 34)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sending)
                     TextField(boardString("发消息给 %@", peerName), text: $draft, axis: .vertical)
-                        .lineLimit(1...4).textFieldStyle(.roundedBorder).focused($editing).disabled(sending)
-                    Button(boardString("发送")) { sendText() }
-                        .buttonStyle(BoardPressStyle(.prominent)).tint(family.action)
-                        .disabled(sending || dictation.listening || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .font(.system(size: chatFontSize))
+                        .lineLimit(1...4)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        .focused($editing).disabled(sending)
+                    Button {
+                        sendText()
+                    } label: {
+                        Image(systemName: "paperplane.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(Color.white)
+                            .frame(width: 36, height: 34)
+                            .background(family.action.opacity((sending || dictation.listening || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) ? 0.42 : 1),
+                                        in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(sending || dictation.listening || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
-        .padding(.horizontal, 12).padding(.vertical, 8)
+        .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 10)
+        .background { BoardActionBar() }
+    }
+}
+
+// 消息中心本地持久化缓存：按服务器与账号隔离保存班级对象、教师好友及聊天历史，打开时秒开本机记录。
+private enum InboxLocalCache {
+    struct CachedMedia: Codable {
+        let id, kind, filename: String
+        let size: Int64
+        let duration: Int
+        init(_ m: ChatMediaRef) { id = m.id; kind = m.kind; filename = m.filename; size = m.size; duration = m.duration }
+        func toRef() -> ChatMediaRef { ChatMediaRef(id: id, kind: kind, size: size, duration: duration, filename: filename) }
+    }
+    struct CachedEntry: Codable {
+        let id: Int64
+        let time: Double
+        let text: String
+        let hasImage: Bool
+        let media: CachedMedia?
+        let broadcast: Bool?
+    }
+    struct CachedReply: Codable {
+        let id: Int64
+        let sourceID: String
+        let time: Double
+        let fullScreen: Bool
+        let readAt: Int64?
+        let text: String
+        let media: CachedMedia?
+        let mine: Bool
+    }
+    struct CachedClassroom: Codable {
+        let base: String
+        let name: String?
+        let alias: String?
+        let stamp: String
+        let entries: [CachedEntry]
+        let replies: [CachedReply]
+    }
+    struct CachedPeer: Codable {
+        let id, name, preview, stamp: String
+        let latestSeq, latestInSeq: Int64
+        let latestTime: Double?
+    }
+    struct CachedDM: Codable {
+        let id, quoteSeq: Int64
+        let time: Double
+        let outgoing: Bool
+        let readAt: Int64
+        let text: String
+        let media: CachedMedia?
+    }
+    struct Snapshot: Codable {
+        var classrooms: [CachedClassroom] = []
+        var dmPeers: [CachedPeer] = []
+        var dmHistories: [String: [CachedDM]] = [:]
+    }
+
+    private static func fileURL(for room: Connection) -> URL? {
+        guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let raw = (room.serverOrigin?.absoluteString ?? "") + "|" + room.token
+        let digest = SHA256.hash(data: Data(raw.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("classboard-inbox-\(digest).json")
+    }
+
+    private static func readSnapshot(for room: Connection) -> Snapshot {
+        guard let url = fileURL(for: room), let data = try? Data(contentsOf: url),
+              let snap = try? JSONDecoder().decode(Snapshot.self, from: data) else { return Snapshot() }
+        return snap
+    }
+
+    private static func writeSnapshot(_ snap: Snapshot, for room: Connection) {
+        guard let url = fileURL(for: room), let data = try? JSONEncoder().encode(snap) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    static func load(for room: Connection) -> (classrooms: [ClassroomInbox], dmPeers: [TeacherDMPeer]) {
+        let snap = readSnapshot(for: room)
+        let rooms: [ClassroomInbox] = snap.classrooms.compactMap { c in
+            guard let url = URL(string: c.base) else { return nil }
+            let conn = Connection(base: url, pin: "", token: room.token, name: c.name, alias: c.alias)
+            let entries = c.entries.map {
+                InboxEntry(id: $0.id, source: conn, date: Date(timeIntervalSince1970: $0.time),
+                           text: $0.text, hasImage: $0.hasImage, media: $0.media?.toRef(), broadcast: $0.broadcast ?? false)
+            }
+            let replies = c.replies.map {
+                InboxReplyRecord(id: $0.id, sourceID: $0.sourceID, date: Date(timeIntervalSince1970: $0.time),
+                                 fullScreen: $0.fullScreen, readAt: $0.readAt,
+                                 text: $0.text, mine: $0.mine, media: $0.media?.toRef())
+            }
+            return ClassroomInbox(source: conn, entries: entries, replies: replies, stamp: c.stamp)
+        }
+        let peers = snap.dmPeers.map {
+            TeacherDMPeer(id: $0.id, name: $0.name, latestSeq: $0.latestSeq, latestInSeq: $0.latestInSeq,
+                          latestDate: $0.latestTime.map { Date(timeIntervalSince1970: $0) },
+                          latestPreview: $0.preview, stamp: $0.stamp)
+        }
+        return (rooms, peers)
+    }
+
+    static func save(for room: Connection, classrooms: [ClassroomInbox], dmPeers: [TeacherDMPeer]) {
+        var snap = readSnapshot(for: room)
+        snap.classrooms = classrooms.map { c in
+            let entries = (c.entries ?? []).prefix(120).map {
+                CachedEntry(id: $0.id, time: $0.date.timeIntervalSince1970, text: $0.text,
+                            hasImage: $0.hasImage, media: $0.media.map { CachedMedia($0) }, broadcast: $0.broadcast)
+            }
+            let replies = (c.replies ?? []).prefix(150).map {
+                CachedReply(id: $0.id, sourceID: $0.sourceID, time: $0.date.timeIntervalSince1970,
+                            fullScreen: $0.fullScreen, readAt: $0.readAt,
+                            text: $0.text, media: $0.media.map { CachedMedia($0) }, mine: $0.mine)
+            }
+            return CachedClassroom(base: c.source.base.absoluteString, name: c.source.name, alias: c.source.alias,
+                                   stamp: c.stamp, entries: entries, replies: replies)
+        }
+        snap.dmPeers = dmPeers.map {
+            CachedPeer(id: $0.id, name: $0.name, preview: $0.latestPreview, stamp: $0.stamp,
+                       latestSeq: $0.latestSeq, latestInSeq: $0.latestInSeq,
+                       latestTime: $0.latestDate?.timeIntervalSince1970)
+        }
+        writeSnapshot(snap, for: room)
+    }
+
+    static func loadDM(for room: Connection, peerID: String) -> [TeacherDMMessage] {
+        let snap = readSnapshot(for: room)
+        return (snap.dmHistories[peerID] ?? []).map {
+            TeacherDMMessage(id: $0.id, date: Date(timeIntervalSince1970: $0.time), outgoing: $0.outgoing,
+                             quoteSeq: $0.quoteSeq, readAt: $0.readAt, text: $0.text, media: $0.media?.toRef())
+        }
+    }
+
+    static func saveDM(for room: Connection, peerID: String, messages: [TeacherDMMessage]) {
+        var snap = readSnapshot(for: room)
+        snap.dmHistories[peerID] = messages.prefix(150).map {
+            CachedDM(id: $0.id, quoteSeq: $0.quoteSeq, time: $0.date.timeIntervalSince1970,
+                     outgoing: $0.outgoing, readAt: $0.readAt, text: $0.text,
+                     media: $0.media.map { CachedMedia($0) })
+        }
+        writeSnapshot(snap, for: room)
+    }
+}
+
+// 本地发送记录存储：保存教师发送过的文字、语音与文件副本，可在设置中查看和手动删除。
+private enum SentLocalArchive {
+    struct Item: Codable, Identifiable {
+        let id, kind, target, text, filename, localFile: String
+        let time: Double
+        let size: Int64
+        let duration: Int
+    }
+
+    private static func dirURL() -> URL? {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        let dir = docs.appendingPathComponent("SentArchive", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func list() -> [Item] {
+        guard let dir = dirURL(), let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
+              let items = try? JSONDecoder().decode([Item].self, from: data) else { return [] }
+        return items
+    }
+
+    private static func save(_ items: [Item]) {
+        guard let dir = dirURL() else { return }
+        var kept = items
+        while kept.count > 200 {
+            let dropped = kept.removeLast()
+            if !dropped.localFile.isEmpty { try? FileManager.default.removeItem(at: dir.appendingPathComponent(dropped.localFile)) }
+        }
+        if let data = try? JSONEncoder().encode(kept) {
+            try? data.write(to: dir.appendingPathComponent("index.json"), options: .atomic)
+        }
+    }
+
+    static func recordText(target: String, text: String) {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        var items = list()
+        items.insert(Item(id: UUID().uuidString, kind: "text", target: target, text: clean, filename: "",
+                          localFile: "", time: Date().timeIntervalSince1970, size: Int64(clean.utf8.count), duration: 0), at: 0)
+        save(items)
+    }
+
+    static func recordFile(kind: String, target: String, filename: String, sourceURL: URL, duration: Int, caption: String) {
+        guard let dir = dirURL() else { return }
+        let id = UUID().uuidString
+        let safe = filename.isEmpty ? (kind == "voice" ? "voice.wav" : "file.bin") : filename.replacingOccurrences(of: "/", with: "_")
+        let localName = "\(id)_\(safe)"
+        let dest = dir.appendingPathComponent(localName)
+        guard (try? FileManager.default.copyItem(at: sourceURL, to: dest)) != nil else { return }
+        let sz = ((try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value) ?? 0
+        var items = list()
+        items.insert(Item(id: id, kind: kind, target: target, text: caption.trimmingCharacters(in: .whitespacesAndNewlines),
+                          filename: safe, localFile: localName, time: Date().timeIntervalSince1970, size: sz, duration: duration), at: 0)
+        save(items)
+    }
+
+    static func delete(id: String) {
+        guard let dir = dirURL() else { return }
+        var items = list()
+        if let idx = items.firstIndex(where: { $0.id == id }) {
+            let removed = items.remove(at: idx)
+            if !removed.localFile.isEmpty { try? FileManager.default.removeItem(at: dir.appendingPathComponent(removed.localFile)) }
+            save(items)
+        }
+    }
+
+    static func clearAll() {
+        guard let dir = dirURL() else { return }
+        for it in list() where !it.localFile.isEmpty {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(it.localFile))
+        }
+        save([])
+    }
+}
+
+@MainActor private struct SentArchiveView: View {
+    @State private var items: [SentLocalArchive.Item] = []
+    @State private var confirmClear = false
+
+    var body: some View {
+        List {
+            if items.isEmpty {
+                Text(boardString("暂无本地发送记录")).foregroundStyle(.secondary)
+            } else {
+                ForEach(items) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(item.target).font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Text(Date(timeIntervalSince1970: item.time).formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                        let tag = item.kind == "voice" ? boardString("[语音 %d秒]", item.duration)
+                            : (item.kind == "file" ? "[文件] " + item.filename : "")
+                        let bodyText = [tag, item.text].filter { !$0.isEmpty }.joined(separator: " ")
+                        Text(bodyText).font(.body).lineLimit(3)
+                    }
+                    .swipeActions {
+                        Button(role: .destructive) {
+                            SentLocalArchive.delete(id: item.id)
+                            items = SentLocalArchive.list()
+                        } label: { Label(boardString("删除"), systemImage: "trash") }
+                    }
+                }
+            }
+        }
+        .navigationTitle(boardString("本地发送记录"))
+        .toolbar {
+            if !items.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(boardString("全部清空"), role: .destructive) { confirmClear = true }
+                }
+            }
+        }
+        .alert(boardString("清空全部本地发送记录？"), isPresented: $confirmClear) {
+            Button(boardString("清空"), role: .destructive) {
+                SentLocalArchive.clearAll()
+                items = []
+            }
+            Button(boardString("取消"), role: .cancel) {}
+        }
+        .onAppear { items = SentLocalArchive.list() }
     }
 }
 
@@ -6577,6 +7004,7 @@ struct BoardStatusEvent: Identifiable, Hashable {
     @AppStorage(BoardLanguage.storageKey) private var language = BoardLanguage.system
     @AppStorage("appearance.theme") private var appearance = "system"
     @AppStorage("appearance.font") private var fontSize = "system"
+    @AppStorage("appearance.chatFont") private var chatFontSize: Double = 18
     @AppStorage("appearance.family") private var family = BoardColorFamily.ocean
     @AppStorage("appearance.textTone") private var textTone = BoardTextTone.system
     @AppStorage("teacher.inbox.boardStatusExpanded") private var boardStatusExpanded = false
@@ -6619,6 +7047,18 @@ struct BoardStatusEvent: Identifiable, Hashable {
                         Text(boardString("系统字号")).tag("system")
                         Text(boardString("大")).tag("large")
                         Text(boardString("更大")).tag("larger")
+                    }
+                    Picker(boardString("聊天字号"), selection: $chatFontSize) {
+                        Text(boardString("小")).tag(16.0)
+                        Text(boardString("标准")).tag(18.0)
+                        Text(boardString("稍大")).tag(20.0)
+                        Text(boardString("大")).tag(22.0)
+                        Text(boardString("特大")).tag(24.0)
+                    }
+                    NavigationLink {
+                        SentArchiveView()
+                    } label: {
+                        Label(boardString("本地发送记录"), systemImage: "tray.full")
                     }
                     Picker(boardString("界面色系"), selection: $family) {
                         ForEach(BoardColorFamily.allCases) { option in
