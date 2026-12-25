@@ -388,6 +388,7 @@ private actor PreviewVideo {
     }
     // 消息中心由独立的 SwiftUI sheet 承载，外层提醒轮询须跟随它暂停和恢复。
     @Published var inboxPresented = false
+    @Published var inboxDirectRoom: Connection? = nil
     // UIKit 弹窗内切到消息中心不会触发首页 sheet，需独立暂停前台提醒轮询。
     @Published var inboxNoticeVisible = false
     @Published var rooms: [Connection] = []
@@ -3932,6 +3933,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     }
 
     var initialDM: (id: String, name: String)? = nil
+    // 由弹窗或系统通知直达对应对话时为 true：直接把目标对话作为根视图，左缘右滑直接退回原界面。
+    var directOnly: Bool = false
     @State private var inboxPath: [InboxRoute] = []
     @State private var classrooms: [ClassroomInbox] = []
     @State private var dmPeers: [TeacherDMPeer] = []
@@ -3997,76 +4000,105 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     }
 
     var body: some View {
-        NavigationStack(path: $inboxPath) {
-            List {
-                Section {
-                    InboxClassControls(board: board, room: room)
-                        .id(room.inboxKey)
-                        .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
-                }
-                // 教师对话排在班级对话上面，放在同一列表中，各自支持点击展开/收缩并持久化状态。
-                Section {
-                    HStack {
-                        sectionToggleRow(title: boardString("教师对话"), expanded: $dmExpanded, unread: hasUnreadDM)
-                        Button {
-                            showFriendsSheet = true
-                        } label: {
-                            Label(boardString("加好友"), systemImage: "person.badge.plus")
-                                .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                    if dmExpanded {
-                        if dmPeers.isEmpty && !loading {
-                            Text(boardString("暂无好友，点击右侧「加好友」添加教师")).font(.subheadline).foregroundStyle(.secondary).padding(.leading, 15)
+        Group {
+            if directOnly {
+                NavigationStack {
+                    Group {
+                        if let dm = initialDM {
+                            TeacherDMConversationView(board: board, room: room, peerID: dm.id, peerName: dm.name) {
+                                dmSeenRevision += 1
+                            }
                         } else {
-                            ForEach(dmPeers) { peer in
-                                NavigationLink(value: InboxRoute.dm(peer.id, peer.name)) { dmPeerRow(peer) }
-                                    .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                            ConversationView(board: board, id: initialRoom.base, classrooms: $classrooms, historyVersion: $historyVersion, refresh: refresh,
+                                             openImage: { imageEntry = $0 },
+                                             remove: { deletingEntry = $0 })
+                        }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button { closeInbox() } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "chevron.left").font(.body.weight(.semibold))
+                                    Text(boardString("返回"))
+                                }
                             }
                         }
                     }
-                    sectionToggleRow(title: boardString("班级对话"), expanded: $roomsExpanded, unread: hasUnreadRooms)
-                    if roomsExpanded {
-                        if loading { ProgressView(boardString("正在读取")) }
-                        if !error.isEmpty { Label(error, systemImage: "exclamationmark.circle") }
-                        else if !loading && classrooms.isEmpty {
-                            Text(boardString("暂无授权班级")).foregroundStyle(.secondary)
-                        }
-                        ForEach(Self.sortClassrooms(classrooms)) { group in
-                            NavigationLink(value: InboxRoute.room(group.id)) { classroomRow(group) }
-                                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
-                        }
-                    }
+                    .boardSwipeBack { closeInbox() }
                 }
-                Section {
-                    DisclosureGroup(boardString("白板状态通知"), isExpanded: $boardStatusExpanded) {
-                        BoardStatusNotifyFields(board: board, room: room, refreshTrigger: statusRefreshTick)
+            } else {
+                NavigationStack(path: $inboxPath) {
+                    List {
+                        Section {
+                            InboxClassControls(board: board, room: room)
+                                .id(room.inboxKey)
+                                .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
+                        }
+                        // 教师对话排在班级对话上面，放在同一列表中，各自支持点击展开/收缩并持久化状态。
+                        Section {
+                            HStack {
+                                sectionToggleRow(title: boardString("教师对话"), expanded: $dmExpanded, unread: hasUnreadDM)
+                                Button {
+                                    showFriendsSheet = true
+                                } label: {
+                                    Label(boardString("加好友"), systemImage: "person.badge.plus")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if dmExpanded {
+                                if dmPeers.isEmpty && !loading {
+                                    Text(boardString("暂无好友，点击右侧「加好友」添加教师")).font(.subheadline).foregroundStyle(.secondary).padding(.leading, 15)
+                                } else {
+                                    ForEach(dmPeers) { peer in
+                                        NavigationLink(value: InboxRoute.dm(peer.id, peer.name)) { dmPeerRow(peer) }
+                                            .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                                    }
+                                }
+                            }
+                            sectionToggleRow(title: boardString("班级对话"), expanded: $roomsExpanded, unread: hasUnreadRooms)
+                            if roomsExpanded {
+                                if loading { ProgressView(boardString("正在读取")) }
+                                if !error.isEmpty { Label(error, systemImage: "exclamationmark.circle") }
+                                else if !loading && classrooms.isEmpty {
+                                    Text(boardString("暂无授权班级")).foregroundStyle(.secondary)
+                                }
+                                ForEach(Self.sortClassrooms(classrooms)) { group in
+                                    NavigationLink(value: InboxRoute.room(group.id)) { classroomRow(group) }
+                                        .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                                }
+                            }
+                        }
+                        Section {
+                            DisclosureGroup(boardString("白板状态通知"), isExpanded: $boardStatusExpanded) {
+                                BoardStatusNotifyFields(board: board, room: room, refreshTrigger: statusRefreshTick)
+                            }
+                        }
                     }
+                    .boardForm()
+                    .boardBar()
+                    // 对话页保留系统返回手势，只在列表根页关闭收件箱。
+                    .boardSwipeBack { if inboxPath.isEmpty { closeInbox() } }
+                    .navigationTitle(boardString("消息中心"))
+                    .navigationBarTitleDisplayMode(.inline)
+                    .navigationDestination(for: InboxRoute.self) { route in
+                        switch route {
+                        case .room(let id):
+                            ConversationView(board: board, id: id, classrooms: $classrooms, historyVersion: $historyVersion, refresh: refresh,
+                                             openImage: { imageEntry = $0 },
+                                             remove: { deletingEntry = $0 })
+                        case .dm(let peerID, let peerName):
+                            TeacherDMConversationView(board: board, room: room, peerID: peerID, peerName: peerName) {
+                                dmSeenRevision += 1
+                                Task { if let list = try? await board.dmPeers(for: room) { dmPeers = list } }
+                            }
+                        }
+                    }
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button(boardString("完成")) { closeInbox() } } }
+                    .refreshable { await refresh() }
                 }
             }
-            .boardForm()
-            .boardBar()
-            // 对话页保留系统返回手势，只在列表根页关闭收件箱。
-            .boardSwipeBack { if inboxPath.isEmpty { closeInbox() } }
-            .navigationTitle(boardString("消息中心"))
-            .navigationBarTitleDisplayMode(.inline)
-            .navigationDestination(for: InboxRoute.self) { route in
-                switch route {
-                case .room(let id):
-                    ConversationView(board: board, id: id, classrooms: $classrooms, historyVersion: $historyVersion, refresh: refresh,
-                                     openImage: { imageEntry = $0 },
-                                     remove: { deletingEntry = $0 })
-                case .dm(let peerID, let peerName):
-                    TeacherDMConversationView(board: board, room: room, peerID: peerID, peerName: peerName) {
-                        dmSeenRevision += 1
-                        Task { if let list = try? await board.dmPeers(for: room) { dmPeers = list } }
-                    }
-                }
-            }
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(boardString("完成")) { closeInbox() } } }
-            .refreshable { await refresh() }
         }
         // 在导航栈上监听授权变化，优先从本机缓存秒开列表与记录，再静默同步增量。
         .task {
@@ -4075,8 +4107,11 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                 if !cached.classrooms.isEmpty { classrooms = cached.classrooms; loading = false }
                 if !cached.dmPeers.isEmpty { dmPeers = cached.dmPeers; loading = false }
             }
+            if directOnly && initialDM == nil && !classrooms.contains(where: { $0.id == initialRoom.base }) {
+                classrooms.append(ClassroomInbox(source: initialRoom, entries: nil, replies: nil, awaitingHistory: true))
+            }
             await refresh()
-            await pollClassList()
+            if !directOnly { await pollClassList() }
         }
         .sheet(isPresented: $showFriendsSheet) {
             TeacherFriendsSheet(board: board, room: room) {
@@ -6380,7 +6415,7 @@ private enum SentLocalArchive {
         }
         .padding(20)
         .sheet(isPresented: $openFullInbox) {
-            NativeInbox(board: board, initialRoom: source, noticeClose: { openFullInbox = false; close() }, initialDM: (peerID, peerName))
+            NativeInbox(board: board, initialRoom: source, noticeClose: { openFullInbox = false; close() }, initialDM: (peerID, peerName), directOnly: true)
         }
         .onAppear { board.inboxNoticeVisible = true }
         .onDisappear {
@@ -6637,7 +6672,7 @@ private enum SentLocalArchive {
     var body: some View {
         Group {
             if let openedRoom {
-                NativeInbox(board: board, initialRoom: openedRoom, noticeClose: close)
+                NativeInbox(board: board, initialRoom: openedRoom, noticeClose: close, directOnly: true)
                     .modifier(BoardAppearance())
             } else {
                 notice
@@ -6694,6 +6729,8 @@ private enum SentLocalArchive {
                                     .buttonStyle(.plain)
                                     .accessibilityHint(boardString("打开历史对话"))
                                     MessageBodyText(text: entry.text)
+                                        .contentShape(Rectangle())
+                                        .onTapGesture { openChat(entry.source) }
                                     if entry.hasImage { Button(boardString("查看图片")) { previewEntry = entry } }
                                     Button(boardString("回复")) { selected = entry; status = "" }.buttonStyle(BoardPressStyle(.bordered))
                                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -6776,6 +6813,7 @@ private enum SentLocalArchive {
     static let shared = ShortcutNavigation()
     enum Destination: Equatable {
         case inbox, boardPreview
+        case inboxRoom(String)
         case switchClass(String)
         case sendText(String)
         case sharedImage(URL)
@@ -7699,8 +7737,13 @@ private struct BoardHelp: View {
 
         }
         // 主界面随班级重建，消息页挂在稳定的外层，切班不触发关闭。
-        .sheet(isPresented: $board.inboxPresented) {
-            if let room = board.connection {
+        .sheet(isPresented: $board.inboxPresented, onDismiss: { board.inboxDirectRoom = nil }) {
+            if let direct = board.inboxDirectRoom {
+                NativeInbox(board: board, initialRoom: direct, noticeClose: {
+                    board.inboxPresented = false
+                    board.inboxDirectRoom = nil
+                }, directOnly: true)
+            } else if let room = board.connection {
                 NativeInbox(board: board, initialRoom: room)
             }
         }
@@ -8108,8 +8151,21 @@ private struct BoardHelp: View {
                     board.status = boardString("打开白板消息需要连接学校教室。")
                     return
                 }
-                if !viewport && !showCallSheet && !group { openInbox() }
+                if !viewport && !showCallSheet && !group { board.inboxDirectRoom = nil; openInbox() }
                 else { board.status = boardString("请先关闭当前窗口，再打开白板消息。") }
+            case .inboxRoom(let baseStr):
+                shortcuts.destination = nil
+                noticeFocus = nil
+                guard room.roomId != nil else {
+                    board.status = boardString("打开白板消息需要连接学校教室。")
+                    return
+                }
+                if !viewport && !showCallSheet && !group {
+                    board.inboxDirectRoom = board.rooms.first(where: { $0.base.absoluteString == baseStr }) ?? room
+                    openInbox()
+                } else {
+                    board.status = boardString("请先关闭当前窗口，再打开白板消息。")
+                }
             case .boardPreview:
                 shortcuts.destination = nil
                 noticeFocus = nil
@@ -8865,8 +8921,13 @@ private struct BoardHelp: View {
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        let roomBase = response.notification.request.content.userInfo["roomBase"] as? String
         Task { @MainActor in
-            ShortcutNavigation.shared.destination = .inbox
+            if let roomBase, !roomBase.isEmpty {
+                ShortcutNavigation.shared.destination = .inboxRoom(roomBase)
+            } else {
+                ShortcutNavigation.shared.destination = .inbox
+            }
         }
         completionHandler()
     }
