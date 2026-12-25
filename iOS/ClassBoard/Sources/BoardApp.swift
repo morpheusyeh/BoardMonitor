@@ -3053,11 +3053,12 @@ private struct ReplyAlertToggles: View {
     private func chip(_ title: String, active: Bool, disabled: Bool = false, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(boardString(title))
-                .font(.footnote.weight(active ? .semibold : .regular))
+                .font(.subheadline.weight(active ? .semibold : .regular))
                 .foregroundStyle(active ? Color.accentColor : Color.secondary)
                 .lineLimit(1).minimumScaleFactor(0.85)
-                .padding(.horizontal, 8).padding(.vertical, 4)
+                .padding(.horizontal, 12).padding(.vertical, 6)
                 .background(active ? Color.accentColor.opacity(0.14) : Color.clear, in: Capsule())
+                .overlay(Capsule().stroke(active ? Color.accentColor.opacity(0.55) : Color.secondary.opacity(0.35), lineWidth: 1))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -3065,7 +3066,7 @@ private struct ReplyAlertToggles: View {
     }
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 10) {
             chip("弹窗", active: flags & 1 != 0, disabled: display) {
                 flags = (flags & 1 != 0) ? (flags & ~1) : (flags | 1)
             }
@@ -4043,9 +4044,6 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     DisclosureGroup(boardString("白板状态通知"), isExpanded: $boardStatusExpanded) {
                         BoardStatusNotifyFields(board: board, room: room, refreshTrigger: statusRefreshTick)
                     }
-                    DisclosureGroup(boardString("Bark 通知设置"), isExpanded: $barkExpanded) {
-                        BarkSettingsFields(board: board, room: room)
-                    }
                 }
             }
             .boardForm()
@@ -4162,19 +4160,19 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         let isUnread = peer.unread(origin: room.serverOrigin)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(peer.name).font(.headline).lineLimit(1)
+                Text(peer.name).font(.body.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 4)
                 if let date = peer.latestDate, !peer.latestPreview.isEmpty {
-                    Text(Self.compactRowTime(date)).font(.caption).foregroundStyle(.secondary)
+                    Text(Self.compactRowTime(date)).font(.footnote).foregroundStyle(.secondary)
                 }
             }
             if peer.latestDate != nil && !peer.latestPreview.isEmpty {
-                Text(peer.latestPreview).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
+                Text(peer.latestPreview).lineLimit(1).font(.body).foregroundStyle(.secondary)
             } else {
-                Text(boardString("开始教师对话")).font(.subheadline).foregroundStyle(.secondary)
+                Text(boardString("开始教师对话")).font(.body).foregroundStyle(.secondary)
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
         .padding(.leading, 14)
         .overlay(alignment: .topLeading) {
             if isUnread { Circle().fill(Color.red).frame(width: 8, height: 8).padding(.top, 5) }
@@ -4185,14 +4183,14 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     private func classroomRow(_ group: ClassroomInbox) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(group.source.label).font(.headline).lineLimit(1)
+                Text(group.source.label).font(.body.weight(.semibold)).lineLimit(1)
                 Spacer(minLength: 4)
                 if let latest = group.conversation.last {
-                    Text(Self.compactRowTime(latest.date)).font(.caption).foregroundStyle(.secondary)
+                    Text(Self.compactRowTime(latest.date)).font(.footnote).foregroundStyle(.secondary)
                 }
             }
             if let latest = group.conversation.last {
-                Text(latest.text).lineLimit(1).font(.subheadline).foregroundStyle(.secondary)
+                Text(latest.text).lineLimit(1).font(.body).foregroundStyle(.secondary)
             } else {
                 Text(boardString("打开历史对话")).font(.subheadline).foregroundStyle(.secondary)
             }
@@ -4826,10 +4824,20 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         withAnimation(.easeOut(duration: max(0.15, duration))) {
                             proxy.scrollTo("conversation-end", anchor: .bottom)
                         }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                             withAnimation(.easeOut(duration: 0.18)) {
                                 proxy.scrollTo("conversation-end", anchor: .bottom)
                             }
+                        }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                proxy.scrollTo("conversation-end", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            proxy.scrollTo("conversation-end", anchor: .bottom)
                         }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
@@ -5091,7 +5099,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                                   text: Binding(get: { draft }, set: { value in editDraft(value) }), axis: .vertical)
                             .font(.system(size: chatFontSize))
                             .lineLimit(1...4)
-                            .padding(.horizontal, 10).padding(.vertical, 7)
+                            .padding(.horizontal, 12).padding(.vertical, 10)
                             .padding(.trailing, draft.isEmpty ? 0 : 40)
                             .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                             .focused($editing).disabled(sending || voice.recording)
@@ -5651,10 +5659,14 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         Color.clear.frame(height: 1).id("dm-bottom")
                     }
                     .padding(.horizontal, 16).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { editing = false }
                 }
                 .background(scheme == .dark ? Color(red: 14/255, green: 22/255, blue: 33/255) : Color(red: 230/255, green: 238/255, blue: 244/255))
                 .boardBottomAnchoredScroll()
                 .scrollDismissesKeyboard(.interactively)
+                .onTapGesture { editing = false }
                 .onChange(of: ordered.last?.id) { latest in
                     guard let latest else { return }
                     let previous = lastAnchoredDM
@@ -5995,7 +6007,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     TextField(boardString("发消息给 %@", peerName), text: $draft, axis: .vertical)
                         .font(.system(size: chatFontSize))
                         .lineLimit(1...4)
-                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
                         .background(BoardPalette.surface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .focused($editing).disabled(sending)
                     Button {
@@ -7054,11 +7066,6 @@ struct BoardStatusEvent: Identifiable, Hashable {
                         Text(boardString("稍大")).tag(20.0)
                         Text(boardString("大")).tag(22.0)
                         Text(boardString("特大")).tag(24.0)
-                    }
-                    NavigationLink {
-                        SentArchiveView()
-                    } label: {
-                        Label(boardString("本地发送记录"), systemImage: "tray.full")
                     }
                     Picker(boardString("界面色系"), selection: $family) {
                         ForEach(BoardColorFamily.allCases) { option in
