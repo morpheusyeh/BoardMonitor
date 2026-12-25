@@ -11,7 +11,7 @@ on:
           - macos-15
           - macos-26
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: ${{ inputs.runner }}
@@ -28,8 +28,14 @@ jobs:
           ditto build/Build/Products/Release-iphoneos/ClassBoard.app Payload/ClassBoard.app
           zip -qry ClassBoardTeacher.ipa Payload
           unzip -tq ClassBoardTeacher.ipa
-      - uses: actions/upload-artifact@v6
-        with:
-          name: ClassBoardTeacher-personal
-          path: iOS/ClassBoardTeacher.ipa
-          if-no-files-found: error
+      - name: Publish IPA to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          TAG="ios-personal-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ClassBoardTeacher.ipa --clobber
+          else
+            gh release create "$TAG" ClassBoardTeacher.ipa --title "ClassBoard iOS Personal IPA" --notes "Latest unsigned personal sideload IPA built from main." --latest=false
+          fi

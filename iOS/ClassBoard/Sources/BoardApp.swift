@@ -4227,6 +4227,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         @State private var statusTone = BoardNoticeTone.progress
         @State private var visibleCount = 30
         @State private var expanding = false
+        @State private var lastAnchoredID: String?
         // 新首页与已有回复无交集时可能缺页，重置旧游标，避免把两段不连续的历史直接拼接。
         private func mergeReplies(_ recent: [InboxReplyRecord], at index: Int) {
             let previous = classrooms[index].replies ?? []
@@ -4748,12 +4749,26 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         .contentShape(Rectangle())
                         .onTapGesture { dismissKeyboard() }
                     }
+                    .boardBottomAnchoredScroll()
                     .clipped()
                     .scrollDismissesKeyboard(.interactively)
                     .onTapGesture { dismissKeyboard() }
                     .task(id: items.last?.id) {
+                        guard let latest = items.last?.id else { return }
+                        let previous = lastAnchoredID
+                        lastAnchoredID = latest
+                        if #available(iOS 17.0, *) {
+                            // iOS 17+ 初始已固定在底部，仅在打开后收到新消息时滚动，避免打开历史记录自动上滚。
+                            guard previous != nil && previous != latest else { return }
+                        } else {
+                            guard previous != latest else { return }
+                        }
                         await Task.yield()
-                        if !Task.isCancelled { proxy.scrollTo("conversation-end", anchor: .bottom) }
+                        if !Task.isCancelled {
+                            var tx = Transaction()
+                            tx.disablesAnimations = (previous == nil)
+                            withTransaction(tx) { proxy.scrollTo("conversation-end", anchor: .bottom) }
+                        }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
                         let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
@@ -5523,11 +5538,13 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         }
     }
 
+    @State private var lastAnchoredDM: Int64?
+
     var body: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 8) {
                         if loading { ProgressView(boardString("正在读取…")).frame(maxWidth: .infinity).padding() }
                         else if ordered.isEmpty {
                             Text(boardString("暂无对话记录，可以直接发送消息、图片、语音或文件。")).font(.footnote).foregroundStyle(.secondary)
@@ -5540,9 +5557,23 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
                 }
+                .boardBottomAnchoredScroll()
                 .scrollDismissesKeyboard(.interactively)
-                .onChange(of: ordered.last?.id) { _ in
-                    withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
+                .onChange(of: ordered.last?.id) { latest in
+                    guard let latest else { return }
+                    let previous = lastAnchoredDM
+                    lastAnchoredDM = latest
+                    if #available(iOS 17.0, *) {
+                        guard previous != nil && previous != latest else { return }
+                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
+                    } else {
+                        guard previous != latest else { return }
+                        if previous == nil {
+                            proxy.scrollTo("dm-bottom", anchor: .bottom)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
+                        }
+                    }
                 }
                 .onChange(of: editing) { focused in
                     if focused {
@@ -7285,6 +7316,25 @@ private struct BoardHelp: View {
                         }
                     }
                 }
+                // 同步检查白板上线/下线状态通知，前台开启时通过系统横幅提示。
+                if let origin = source.serverOrigin,
+                   let notifyOn = try? await board.bootNotifySettings(source, command: "get"),
+                   !Task.isCancelled {
+                    if let events = try? await board.boardStatusEvents(source), !Task.isCancelled {
+                        let sKey = "board.status.seq." + origin.absoluteString
+                        let latest = events.map(\.id).max() ?? 0
+                        let prev = defaults.string(forKey: sKey).flatMap { Int64($0) }
+                        if prev == nil {
+                            defaults.set(String(latest), forKey: sKey)
+                        } else if let prev, latest > prev {
+                            if notifyOn {
+                                let fresh = events.filter { $0.id > prev }.sorted { $0.id < $1.id }
+                                await BoardBackgroundRefresh.postBoardStatusNotifications(fresh, originKey: origin.absoluteString)
+                            }
+                            defaults.set(String(latest), forKey: sKey)
+                        }
+                    }
+                }
             }
             guard !Task.isCancelled else { return }
             if !board.inboxPresented, !board.inboxNoticeVisible, !messages.isEmpty, presentInboxPopup(messages) {
@@ -8207,8 +8257,68 @@ private struct BoardHelp: View {
                     hadError = true
                 }
             }
+            // 后台同步检查白板上线/下线状态通知。
+            if !Task.isCancelled,
+               let notifyOn = try? await fetchBootNotify(session: session, origin: origin, token: source.token),
+               let events = try? await fetchBoardStatusEvents(session: session, origin: origin, token: source.token) {
+                let sKey = "board.status.seq." + origin.absoluteString
+                let latest = events.map(\.id).max() ?? 0
+                let prev = defaults.string(forKey: sKey).flatMap { Int64($0) }
+                if prev == nil {
+                    defaults.set(String(latest), forKey: sKey)
+                } else if let prev, latest > prev {
+                    if notifyOn {
+                        let fresh = events.filter { $0.id > prev }.sorted { $0.id < $1.id }
+                        await postBoardStatusNotifications(fresh, originKey: origin.absoluteString)
+                    }
+                    defaults.set(String(latest), forKey: sKey)
+                }
+            }
         }
         return !hadError && !Task.isCancelled
+    }
+
+    nonisolated static func postBoardStatusNotifications(_ events: [BoardStatusEvent], originKey: String) async {
+        guard !events.isEmpty else { return }
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+        for ev in events.suffix(5) {
+            let content = UNMutableNotificationContent()
+            content.title = boardString("白板状态通知")
+            content.body = ev.roomLabel + " " + boardString(ev.online ? "已上线" : "已下线")
+            content.sound = .default
+            content.userInfo = ["kind": "board-status", "roomId": ev.roomId]
+            let req = UNNotificationRequest(identifier: "cb.status." + originKey + "." + String(ev.id), content: content, trigger: nil)
+            try? await center.add(req)
+        }
+    }
+
+    private nonisolated static func fetchBootNotify(session: URLSession, origin: URL, token: String) async throws -> Bool {
+        var request = URLRequest(url: origin.appendingPathComponent("account/bootnotify"), timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.setValue("1", forHTTPHeaderField: "X-Board-Client")
+        request.setValue(token, forHTTPHeaderField: "X-Board-Key")
+        request.httpBody = Data("get".utf8)
+        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "on"
+    }
+
+    private nonisolated static func fetchBoardStatusEvents(session: URLSession, origin: URL, token: String) async throws -> [BoardStatusEvent] {
+        var request = URLRequest(url: origin.appendingPathComponent("account/board-status-events"), timeoutInterval: 8)
+        request.httpMethod = "POST"
+        request.setValue("1", forHTTPHeaderField: "X-Board-Client")
+        request.setValue(token, forHTTPHeaderField: "X-Board-Key")
+        let (data, response) = try await session.data(for: request)
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { row in
+            let p = row.split(separator: "\t", omittingEmptySubsequences: false)
+            guard p.count >= 5, let id = Int64(p[0]), let ts = Double(p[4]) else { return nil }
+            return BoardStatusEvent(id: id, roomId: String(p[1]), roomLabel: String(p[2]), online: p[3] == "online", date: Date(timeIntervalSince1970: ts))
+        }
     }
 
     private nonisolated static func fetchInboxHeads(session: URLSession, origin: URL, token: String) async throws -> [String: Int64]? {
@@ -8257,7 +8367,11 @@ private struct BoardHelp: View {
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([])
+        if notification.request.content.userInfo["kind"] as? String == "board-status" {
+            completionHandler([.banner, .list, .sound])
+        } else {
+            completionHandler([])
+        }
     }
 
     nonisolated func userNotificationCenter(
@@ -8269,6 +8383,16 @@ private struct BoardHelp: View {
             ShortcutNavigation.shared.destination = .inbox
         }
         completionHandler()
+    }
+}
+
+private extension View {
+    @ViewBuilder func boardBottomAnchoredScroll() -> some View {
+        if #available(iOS 17.0, *) {
+            defaultScrollAnchor(.bottom)
+        } else {
+            self
+        }
     }
 }
 
