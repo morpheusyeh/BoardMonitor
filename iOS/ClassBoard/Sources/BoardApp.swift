@@ -4274,6 +4274,20 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         @State private var visibleCount = 30
         @State private var expanding = false
         @State private var lastAnchoredID: String?
+        @State private var keyboardLift: CGFloat = 0
+
+        private static func keyboardOverlap(from note: Notification) -> (height: CGFloat, duration: Double) {
+            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+            guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+                return (0, duration)
+            }
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            let win = scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
+            let screenH = win?.bounds.height ?? UIScreen.main.bounds.height
+            let safeBottom = win?.safeAreaInsets.bottom ?? 0
+            let raw = max(0, screenH - end.minY)
+            return (raw > 20 ? max(0, raw - safeBottom) : 0, duration)
+        }
         // 新首页与已有回复无交集时可能缺页，重置旧游标，避免把两段不连续的历史直接拼接。
         private func mergeReplies(_ recent: [InboxReplyRecord], at index: Int) {
             let previous = classrooms[index].replies ?? []
@@ -4765,75 +4779,80 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
 
         var body: some View {
             let items = classroom?.conversation ?? []
-            ScrollViewReader { proxy in
-                ScrollView {
-                    // 对话页已按 visibleCount 分页，使用 VStack + safeAreaInset 使键盘弹出/收回时历史消息与输入框同步滑动。
-                    VStack(spacing: 8) {
-                        if let classroom {
-                            if classroom.awaitingHistory {
-                                ProgressView(boardString("正在读取"))
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        // 对话页已按 visibleCount 分页，关闭系统键盘避让改由 keyboardLift 与键盘动画同帧驱动，确保历史消息随键盘同步起落。
+                        VStack(spacing: 8) {
+                            if let classroom {
+                                if classroom.awaitingHistory {
+                                    ProgressView(boardString("正在读取"))
+                                } else {
+                                    if classroom.entries == nil { unavailable("未能读取该班消息") }
+                                    if classroom.replies == nil { unavailable("未能读取该班回复记录") }
+                                }
+                                if items.isEmpty && classroom.entries != nil && classroom.replies != nil {
+                                    unavailable("暂无对话")
+                                }
+                                if !classroom.complete && classroom.entries != nil && classroom.replies != nil && ((classroom.entries?.count ?? 0) >= 30 || (classroom.replies?.count ?? 0) >= 50) {
+                                    Button { Task { await expandHistory() } } label: { Image(systemName: "ellipsis") }
+                                        .disabled(expanding).accessibilityLabel("加载更早的消息")
+                                } else if items.count > visibleCount {
+                                    Button { visibleCount += 30 } label: { Image(systemName: "ellipsis") }
+                                        .accessibilityLabel("加载更早的消息")
+                                }
+                                ForEach(items.suffix(visibleCount)) { message in bubble(message) }
                             } else {
-                                if classroom.entries == nil { unavailable("未能读取该班消息") }
-                                if classroom.replies == nil { unavailable("未能读取该班回复记录") }
+                                unavailable("暂无授权班级")
                             }
-                            if items.isEmpty && classroom.entries != nil && classroom.replies != nil {
-                                unavailable("暂无对话")
-                            }
-                            if !classroom.complete && classroom.entries != nil && classroom.replies != nil && ((classroom.entries?.count ?? 0) >= 30 || (classroom.replies?.count ?? 0) >= 50) {
-                                Button { Task { await expandHistory() } } label: { Image(systemName: "ellipsis") }
-                                    .disabled(expanding).accessibilityLabel("加载更早的消息")
-                            } else if items.count > visibleCount {
-                                Button { visibleCount += 30 } label: { Image(systemName: "ellipsis") }
-                                    .accessibilityLabel("加载更早的消息")
-                            }
-                            ForEach(items.suffix(visibleCount)) { message in bubble(message) }
-                        } else {
-                            unavailable("暂无授权班级")
+                            Color.clear.frame(height: 1).id("conversation-end").accessibilityHidden(true)
                         }
-                        Color.clear.frame(height: 1).id("conversation-end").accessibilityHidden(true)
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissKeyboard() }
                     }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismissKeyboard() }
+                    .boardBottomAnchoredScroll()
+                    .scrollDismissesKeyboard(.interactively)
+                    .task(id: items.last?.id) {
+                        guard let latest = items.last?.id else { return }
+                        let previous = lastAnchoredID
+                        lastAnchoredID = latest
+                        if #available(iOS 17.0, *) {
+                            guard previous != nil && previous != latest else { return }
+                        } else {
+                            guard previous != latest else { return }
+                        }
+                        await Task.yield()
+                        if !Task.isCancelled {
+                            var tx = Transaction()
+                            tx.disablesAnimations = (previous == nil)
+                            withTransaction(tx) { proxy.scrollTo("conversation-end", anchor: .bottom) }
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                        let kb = Self.keyboardOverlap(from: note)
+                        withAnimation(.easeOut(duration: max(0.18, kb.duration))) {
+                            keyboardLift = kb.height
+                            if kb.height > 0 {
+                                proxy.scrollTo("conversation-end", anchor: .bottom)
+                            }
+                        }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+                        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+                        withAnimation(.easeOut(duration: max(0.18, duration))) {
+                            keyboardLift = 0
+                        }
+                    }
+                    .refreshable { await refresh() }
                 }
-                .boardBottomAnchoredScroll()
-                .scrollDismissesKeyboard(.interactively)
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    if classroom != nil {
-                        composer.disabled(preparingAttachment)
-                    }
+                if classroom != nil {
+                    composer.disabled(preparingAttachment)
                 }
-                .task(id: items.last?.id) {
-                    guard let latest = items.last?.id else { return }
-                    let previous = lastAnchoredID
-                    lastAnchoredID = latest
-                    if #available(iOS 17.0, *) {
-                        // iOS 17+ 初始已固定在底部，仅在打开后收到新消息时滚动，避免打开历史记录自动上滚。
-                        guard previous != nil && previous != latest else { return }
-                    } else {
-                        guard previous != latest else { return }
-                    }
-                    await Task.yield()
-                    if !Task.isCancelled {
-                        var tx = Transaction()
-                        tx.disablesAnimations = (previous == nil)
-                        withTransaction(tx) { proxy.scrollTo("conversation-end", anchor: .bottom) }
-                    }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
-                    let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
-                    withAnimation(.easeOut(duration: max(0.18, duration))) {
-                        proxy.scrollTo("conversation-end", anchor: .bottom)
-                    }
-                }
-                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        proxy.scrollTo("conversation-end", anchor: .bottom)
-                    }
-                }
-                .refreshable { await refresh() }
             }
+            .padding(.bottom, keyboardLift)
+            .ignoresSafeArea(.keyboard, edges: .bottom)
             .background(NativeInbox.tgCanvas(scheme).ignoresSafeArea())
             .boardBar()
             .navigationTitle(classroom?.source.label ?? boardString("班级对话"))
@@ -5117,7 +5136,6 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             }
             .padding(.horizontal, 12).padding(.top, 6).padding(.bottom, 10)
             .background { BoardActionBar() }
-            .boardGeometryGroup()
         }
 
         private func unavailable(_ title: String) -> some View {
@@ -5630,62 +5648,80 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     @AppStorage("appearance.chatFont") private var chatFontSize: Double = 18
     @State private var showDMPlus = false
     @State private var lastAnchoredDM: Int64?
+    @State private var keyboardLift: CGFloat = 0
+
+    private static func keyboardOverlap(from note: Notification) -> (height: CGFloat, duration: Double) {
+        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+        guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
+            return (0, duration)
+        }
+        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+        let win = scene?.windows.first { $0.isKeyWindow } ?? scene?.windows.first
+        let screenH = win?.bounds.height ?? UIScreen.main.bounds.height
+        let safeBottom = win?.safeAreaInsets.bottom ?? 0
+        let raw = max(0, screenH - end.minY)
+        return (raw > 20 ? max(0, raw - safeBottom) : 0, duration)
+    }
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    if loading { ProgressView(boardString("正在读取…")).frame(maxWidth: .infinity).padding() }
-                    else if ordered.isEmpty {
-                        Text(boardString("暂无对话记录，可以直接发送消息、图片、语音或文件。")).font(.footnote).foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if loading { ProgressView(boardString("正在读取…")).frame(maxWidth: .infinity).padding() }
+                        else if ordered.isEmpty {
+                            Text(boardString("暂无对话记录，可以直接发送消息、图片、语音或文件。")).font(.footnote).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
+                        }
+                        ForEach(ordered) { msg in
+                            dmRow(msg)
+                        }
+                        Color.clear.frame(height: 1).id("dm-bottom")
                     }
-                    ForEach(ordered) { msg in
-                        dmRow(msg)
-                    }
-                    Color.clear.frame(height: 1).id("dm-bottom")
+                    .padding(.horizontal, 16).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { editing = false }
                 }
-                .padding(.horizontal, 16).padding(.vertical, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .onTapGesture { editing = false }
-            }
-            .boardBottomAnchoredScroll()
-            .scrollDismissesKeyboard(.interactively)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    Divider()
-                    composerBar
-                }
-            }
-            .onChange(of: ordered.last?.id) { latest in
-                guard let latest else { return }
-                let previous = lastAnchoredDM
-                lastAnchoredDM = latest
-                if #available(iOS 17.0, *) {
-                    guard previous != nil && previous != latest else { return }
-                    withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
-                } else {
-                    guard previous != latest else { return }
-                    if previous == nil {
-                        proxy.scrollTo("dm-bottom", anchor: .bottom)
-                    } else {
+                .boardBottomAnchoredScroll()
+                .scrollDismissesKeyboard(.interactively)
+                .onChange(of: ordered.last?.id) { latest in
+                    guard let latest else { return }
+                    let previous = lastAnchoredDM
+                    lastAnchoredDM = latest
+                    if #available(iOS 17.0, *) {
+                        guard previous != nil && previous != latest else { return }
                         withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
+                    } else {
+                        guard previous != latest else { return }
+                        if previous == nil {
+                            proxy.scrollTo("dm-bottom", anchor: .bottom)
+                        } else {
+                            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                    let kb = Self.keyboardOverlap(from: note)
+                    withAnimation(.easeOut(duration: max(0.18, kb.duration))) {
+                        keyboardLift = kb.height
+                        if kb.height > 0 {
+                            proxy.scrollTo("dm-bottom", anchor: .bottom)
+                        }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+                    let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+                    withAnimation(.easeOut(duration: max(0.18, duration))) {
+                        keyboardLift = 0
                     }
                 }
             }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
-                let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
-                withAnimation(.easeOut(duration: max(0.18, duration))) {
-                    proxy.scrollTo("dm-bottom", anchor: .bottom)
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                withAnimation(.easeOut(duration: 0.16)) {
-                    proxy.scrollTo("dm-bottom", anchor: .bottom)
-                }
-            }
+            Divider()
+            composerBar
         }
+        .padding(.bottom, keyboardLift)
+        .ignoresSafeArea(.keyboard, edges: .bottom)
         .background((scheme == .dark ? Color(red: 14/255, green: 22/255, blue: 33/255) : Color(red: 230/255, green: 238/255, blue: 244/255)).ignoresSafeArea())
         .navigationTitle(peerName)
         .navigationBarTitleDisplayMode(.inline)
