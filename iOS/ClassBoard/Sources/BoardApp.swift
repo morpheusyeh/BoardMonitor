@@ -4765,94 +4765,74 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
 
         var body: some View {
             let items = classroom?.conversation ?? []
-            VStack(spacing: 0) {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        // 对话页已按 visibleCount 分页，使用 VStack 避免键盘收回时 LazyVStack 懒加载导致底部气泡突然上浮。
-                        VStack(spacing: 8) {
-                            if let classroom {
-                                if classroom.awaitingHistory {
-                                    ProgressView(boardString("正在读取"))
-                                } else {
-                                    if classroom.entries == nil { unavailable("未能读取该班消息") }
-                                    if classroom.replies == nil { unavailable("未能读取该班回复记录") }
-                                }
-                                if items.isEmpty && classroom.entries != nil && classroom.replies != nil {
-                                    unavailable("暂无对话")
-                                }
-                                if !classroom.complete && classroom.entries != nil && classroom.replies != nil && ((classroom.entries?.count ?? 0) >= 30 || (classroom.replies?.count ?? 0) >= 50) {
-                                    Button { Task { await expandHistory() } } label: { Image(systemName: "ellipsis") }
-                                        .disabled(expanding).accessibilityLabel("加载更早的消息")
-                                } else if items.count > visibleCount {
-                                    Button { visibleCount += 30 } label: { Image(systemName: "ellipsis") }
-                                        .accessibilityLabel("加载更早的消息")
-                                }
-                                ForEach(items.suffix(visibleCount)) { message in bubble(message) }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    // 对话页已按 visibleCount 分页，使用 VStack + safeAreaInset 使键盘弹出/收回时历史消息与输入框同步滑动。
+                    VStack(spacing: 8) {
+                        if let classroom {
+                            if classroom.awaitingHistory {
+                                ProgressView(boardString("正在读取"))
                             } else {
-                                unavailable("暂无授权班级")
+                                if classroom.entries == nil { unavailable("未能读取该班消息") }
+                                if classroom.replies == nil { unavailable("未能读取该班回复记录") }
                             }
-                            Color.clear.frame(height: 1).id("conversation-end").accessibilityHidden(true)
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .onTapGesture { dismissKeyboard() }
-                    }
-                    .boardBottomAnchoredScroll()
-                    .clipped()
-                    .scrollDismissesKeyboard(.interactively)
-                    .onTapGesture { dismissKeyboard() }
-                    .task(id: items.last?.id) {
-                        guard let latest = items.last?.id else { return }
-                        let previous = lastAnchoredID
-                        lastAnchoredID = latest
-                        if #available(iOS 17.0, *) {
-                            // iOS 17+ 初始已固定在底部，仅在打开后收到新消息时滚动，避免打开历史记录自动上滚。
-                            guard previous != nil && previous != latest else { return }
+                            if items.isEmpty && classroom.entries != nil && classroom.replies != nil {
+                                unavailable("暂无对话")
+                            }
+                            if !classroom.complete && classroom.entries != nil && classroom.replies != nil && ((classroom.entries?.count ?? 0) >= 30 || (classroom.replies?.count ?? 0) >= 50) {
+                                Button { Task { await expandHistory() } } label: { Image(systemName: "ellipsis") }
+                                    .disabled(expanding).accessibilityLabel("加载更早的消息")
+                            } else if items.count > visibleCount {
+                                Button { visibleCount += 30 } label: { Image(systemName: "ellipsis") }
+                                    .accessibilityLabel("加载更早的消息")
+                            }
+                            ForEach(items.suffix(visibleCount)) { message in bubble(message) }
                         } else {
-                            guard previous != latest else { return }
+                            unavailable("暂无授权班级")
                         }
-                        await Task.yield()
-                        if !Task.isCancelled {
-                            var tx = Transaction()
-                            tx.disablesAnimations = (previous == nil)
-                            withTransaction(tx) { proxy.scrollTo("conversation-end", anchor: .bottom) }
-                        }
+                        Color.clear.frame(height: 1).id("conversation-end").accessibilityHidden(true)
                     }
-                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
-                        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
-                        withAnimation(.easeOut(duration: max(0.15, duration))) {
-                            proxy.scrollTo("conversation-end", anchor: .bottom)
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-                            withAnimation(.easeOut(duration: 0.18)) {
-                                proxy.scrollTo("conversation-end", anchor: .bottom)
-                            }
-                        }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                proxy.scrollTo("conversation-end", anchor: .bottom)
-                            }
-                        }
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo("conversation-end", anchor: .bottom)
-                        }
-                    }
-                    .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-                        guard let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
-                              end.height > 80, end.minY < UIScreen.main.bounds.height else { return }
-                        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.22
-                        withAnimation(.easeOut(duration: max(0.12, duration))) {
-                            proxy.scrollTo("conversation-end", anchor: .bottom)
-                        }
-                    }
-                    .refreshable { await refresh() }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissKeyboard() }
                 }
-                if classroom != nil {
-                    composer.disabled(preparingAttachment).zIndex(1)
+                .boardBottomAnchoredScroll()
+                .scrollDismissesKeyboard(.interactively)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if classroom != nil {
+                        composer.disabled(preparingAttachment)
+                    }
                 }
+                .task(id: items.last?.id) {
+                    guard let latest = items.last?.id else { return }
+                    let previous = lastAnchoredID
+                    lastAnchoredID = latest
+                    if #available(iOS 17.0, *) {
+                        // iOS 17+ 初始已固定在底部，仅在打开后收到新消息时滚动，避免打开历史记录自动上滚。
+                        guard previous != nil && previous != latest else { return }
+                    } else {
+                        guard previous != latest else { return }
+                    }
+                    await Task.yield()
+                    if !Task.isCancelled {
+                        var tx = Transaction()
+                        tx.disablesAnimations = (previous == nil)
+                        withTransaction(tx) { proxy.scrollTo("conversation-end", anchor: .bottom) }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+                    let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+                    withAnimation(.easeOut(duration: max(0.18, duration))) {
+                        proxy.scrollTo("conversation-end", anchor: .bottom)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        proxy.scrollTo("conversation-end", anchor: .bottom)
+                    }
+                }
+                .refreshable { await refresh() }
             }
             .background(NativeInbox.tgCanvas(scheme).ignoresSafeArea())
             .boardBar()
@@ -5206,59 +5186,67 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         if case .received(let entry) = message { return entry.broadcast }
                         return false
                     }()
-                    Text(boardString(message.outgoing ? "已发送" : "收到") + " · " + message.date.formatted()
-                         + (isGroup ? " · " + boardString("群消息") : ""))
+                    Text(boardString(message.outgoing ? "已发送" : "收到") + " · " + message.date.formatted())
                         .font(.caption2).foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 3) {
-                        if !message.text.isEmpty {
-                            MessageBodyText(text: message.text, allowContextMenu: false)
-                                .font(.system(size: chatFontSize))
-                                .fixedSize(horizontal: false, vertical: true)
+                    HStack(alignment: .bottom, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            if !message.text.isEmpty {
+                                MessageBodyText(text: message.text, allowContextMenu: false)
+                                    .font(.system(size: chatFontSize))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            mediaButtons(for: message)
                         }
-                        mediaButtons(for: message)
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(message.outgoing ? NativeInbox.tgOutgoing(scheme) : NativeInbox.tgIncoming(scheme),
-                                in: RoundedRectangle(cornerRadius: 14))
-                    .contentShape(RoundedRectangle(cornerRadius: 14))
-                    .contextMenu {
-                        if case .received(let entry) = message {
-                            Button {
-                                resetQuote(entry)
-                                editing = true
-                            } label: {
-                                Label(boardString("引用"), systemImage: "quote.bubble")
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(message.outgoing ? NativeInbox.tgOutgoing(scheme) : NativeInbox.tgIncoming(scheme),
+                                    in: RoundedRectangle(cornerRadius: 14))
+                        .contentShape(RoundedRectangle(cornerRadius: 14))
+                        .contextMenu {
+                            if case .received(let entry) = message {
+                                Button {
+                                    resetQuote(entry)
+                                    editing = true
+                                } label: {
+                                    Label(boardString("引用"), systemImage: "quote.bubble")
+                                }
+                                .disabled(sending)
                             }
-                            .disabled(sending)
+                            if !message.text.isEmpty {
+                                Button {
+                                    UIPasteboard.general.string = message.text
+                                    statusTone = .success
+                                    status = boardString("已复制")
+                                } label: {
+                                    Label(boardString("复制"), systemImage: "doc.on.doc")
+                                }
+                                Button {
+                                    selectingMessage = SelectableMessageItem(text: message.text)
+                                } label: {
+                                    Label(boardString("选择文字"), systemImage: "selection.pin.in.out")
+                                }
+                            }
+                            if case .sent(let reply) = message, reply.mine && Date().timeIntervalSince(reply.date) <= 180 {
+                                Button(role: .destructive) {
+                                    recallingReply = reply
+                                } label: {
+                                    Label(boardString("撤回"), systemImage: "arrow.uturn.backward")
+                                }
+                                .disabled(sending)
+                            }
+                            if case .received(let entry) = message {
+                                Button(role: .destructive) {
+                                    remove(entry)
+                                } label: {
+                                    Label(boardString("删除"), systemImage: "trash")
+                                }
+                            }
                         }
-                        if !message.text.isEmpty {
-                            Button {
-                                UIPasteboard.general.string = message.text
-                                statusTone = .success
-                                status = boardString("已复制")
-                            } label: {
-                                Label(boardString("复制"), systemImage: "doc.on.doc")
-                            }
-                            Button {
-                                selectingMessage = SelectableMessageItem(text: message.text)
-                            } label: {
-                                Label(boardString("选择文字"), systemImage: "selection.pin.in.out")
-                            }
-                        }
-                        if case .sent(let reply) = message, reply.mine && Date().timeIntervalSince(reply.date) <= 180 {
-                            Button(role: .destructive) {
-                                recallingReply = reply
-                            } label: {
-                                Label(boardString("撤回"), systemImage: "arrow.uturn.backward")
-                            }
-                            .disabled(sending)
-                        }
-                        if case .received(let entry) = message {
-                            Button(role: .destructive) {
-                                remove(entry)
-                            } label: {
-                                Label(boardString("删除"), systemImage: "trash")
-                            }
+                        if isGroup {
+                            Text(boardString("群消息"))
+                                .font(.caption2)
+                                .foregroundStyle(Color.secondary.opacity(0.75))
+                                .fixedSize()
+                                .padding(.bottom, 2)
                         }
                     }
                     if case .sent(let reply) = message {
@@ -5644,56 +5632,61 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     @State private var lastAnchoredDM: Int64?
 
     var body: some View {
-        VStack(spacing: 0) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
-                        if loading { ProgressView(boardString("正在读取…")).frame(maxWidth: .infinity).padding() }
-                        else if ordered.isEmpty {
-                            Text(boardString("暂无对话记录，可以直接发送消息、图片、语音或文件。")).font(.footnote).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
-                        }
-                        ForEach(ordered) { msg in
-                            dmRow(msg)
-                        }
-                        Color.clear.frame(height: 1).id("dm-bottom")
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    if loading { ProgressView(boardString("正在读取…")).frame(maxWidth: .infinity).padding() }
+                    else if ordered.isEmpty {
+                        Text(boardString("暂无对话记录，可以直接发送消息、图片、语音或文件。")).font(.footnote).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center).padding(.vertical, 24)
                     }
-                    .padding(.horizontal, 16).padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture { editing = false }
+                    ForEach(ordered) { msg in
+                        dmRow(msg)
+                    }
+                    Color.clear.frame(height: 1).id("dm-bottom")
                 }
-                .background(scheme == .dark ? Color(red: 14/255, green: 22/255, blue: 33/255) : Color(red: 230/255, green: 238/255, blue: 244/255))
-                .boardBottomAnchoredScroll()
-                .scrollDismissesKeyboard(.interactively)
+                .padding(.horizontal, 16).padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
                 .onTapGesture { editing = false }
-                .onChange(of: ordered.last?.id) { latest in
-                    guard let latest else { return }
-                    let previous = lastAnchoredDM
-                    lastAnchoredDM = latest
-                    if #available(iOS 17.0, *) {
-                        guard previous != nil && previous != latest else { return }
-                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
-                    } else {
-                        guard previous != latest else { return }
-                        if previous == nil {
-                            proxy.scrollTo("dm-bottom", anchor: .bottom)
-                        } else {
-                            withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
-                        }
-                    }
+            }
+            .boardBottomAnchoredScroll()
+            .scrollDismissesKeyboard(.interactively)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    composerBar
                 }
-                .onChange(of: editing) { focused in
-                    if focused {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                            withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
-                        }
+            }
+            .onChange(of: ordered.last?.id) { latest in
+                guard let latest else { return }
+                let previous = lastAnchoredDM
+                lastAnchoredDM = latest
+                if #available(iOS 17.0, *) {
+                    guard previous != nil && previous != latest else { return }
+                    withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
+                } else {
+                    guard previous != latest else { return }
+                    if previous == nil {
+                        proxy.scrollTo("dm-bottom", anchor: .bottom)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.18)) { proxy.scrollTo("dm-bottom", anchor: .bottom) }
                     }
                 }
             }
-            Divider()
-            composerBar
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+                let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+                withAnimation(.easeOut(duration: max(0.18, duration))) {
+                    proxy.scrollTo("dm-bottom", anchor: .bottom)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
+                withAnimation(.easeOut(duration: 0.16)) {
+                    proxy.scrollTo("dm-bottom", anchor: .bottom)
+                }
+            }
         }
+        .background((scheme == .dark ? Color(red: 14/255, green: 22/255, blue: 33/255) : Color(red: 230/255, green: 238/255, blue: 244/255)).ignoresSafeArea())
         .navigationTitle(peerName)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -6088,7 +6081,7 @@ private enum InboxLocalCache {
         guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
         let raw = (room.serverOrigin?.absoluteString ?? "") + "|" + room.token
         let digest = SHA256.hash(data: Data(raw.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
-        return dir.appendingPathComponent("classboard-inbox-\(digest).json")
+        return dir.appendingPathComponent("classboard-inbox-v2-\(digest).json")
     }
 
     private static func readSnapshot(for room: Connection) -> Snapshot {
