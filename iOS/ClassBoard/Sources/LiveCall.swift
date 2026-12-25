@@ -388,9 +388,13 @@ enum VideoRoute: String, CaseIterable {
     private var rtcConnection: RTCPeerConnection?
     private var rtcAudio: RTCAudioTrack?
     private var health: NativeVideoHealth?
+    private static let rtcSSLInitialized: Void = { RTCInitializeSSL() }()
     var videoSize: CGSize? { frame?.size ?? health?.videoSize }
-    private lazy var rtcFactory = RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
-                                                          decoderFactory: RTCDefaultVideoDecoderFactory())
+    private lazy var rtcFactory: RTCPeerConnectionFactory = {
+        _ = Self.rtcSSLInitialized
+        return RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(),
+                                        decoderFactory: RTCDefaultVideoDecoderFactory())
+    }()
 
     func toggleOutputMute() {
         outputMuted.toggle()
@@ -670,9 +674,9 @@ enum VideoRoute: String, CaseIterable {
             let sequence = rtcAttempt
             var unavailable = false
             do {
-                let peer = try await connectRTC(room, id: id, video: video, sequence: sequence)
+                let tracker = video ? NativeVideoHealth() : nil
+                let (peer, track) = try await connectRTC(room, id: id, video: video, sequence: sequence, tracker: tracker)
                 try Task.checkCancellation()
-                let track = peer.transceivers.compactMap { $0.receiver.track as? RTCVideoTrack }.first
                 if video && track == nil { throw BoardError(boardString("白板 WebRTC 视频不可用。")) }
                 let mic = microphone
                 if !video {
@@ -683,10 +687,8 @@ enum VideoRoute: String, CaseIterable {
                     engine.stop()
                 }
 
-                if video, let track {
-                    let tracker = NativeVideoHealth()
-                    // 轨道存在时解码器可能还没输出。首帧前保留已有画面，取消或超时须解绑临时观察者。
-                    track.add(tracker)
+                if video, let track, let tracker {
+                    // 观察者已在 setRemoteDescription 后提前挂载，避免漏接 DTLS 刚通时的首个关键帧。
                     do {
                         while !tracker.hasFrame {
                             try Task.checkCancellation()
@@ -768,14 +770,18 @@ enum VideoRoute: String, CaseIterable {
     }
 
     // 信令交换成功不代表首帧已经到达，界面和回退逻辑还需跟踪实际媒体状态。
-    private func connectRTC(_ room: Connection, id: String, video: Bool, sequence: Int) async throws -> RTCPeerConnection {
+    private func connectRTC(_ room: Connection, id: String, video: Bool, sequence: Int, tracker: NativeVideoHealth?) async throws -> (RTCPeerConnection, RTCVideoTrack?) {
         let config = RTCConfiguration()
         config.sdpSemantics = .unifiedPlan
+        config.bundlePolicy = .maxBundle
+        config.rtcpMuxPolicy = .require
         if let raw = try? await request(room, "ice", id: id),
            let ice = try? JSONDecoder().decode(NativeICE.self, from: raw), !ice.iceServers.isEmpty {
             config.iceServers = ice.iceServers.map {
                 RTCIceServer(urlStrings: $0.urls, username: $0.username, credential: $0.credential)
             }
+        } else {
+            config.iceServers = [RTCIceServer(urlStrings: ["stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478", "stun:stun.l.google.com:19302"])]
         }
         try Task.checkCancellation()
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
@@ -837,16 +843,28 @@ enum VideoRoute: String, CaseIterable {
                 if let error { continuation.resume(throwing: error) } else { continuation.resume() }
             }
         }
-        let connectUntil = Date().addingTimeInterval(6)
-        while Date() < connectUntil {
-            try Task.checkCancellation()
-            switch peer.iceConnectionState {
-            case .connected, .completed: return peer
-            case .failed, .closed: throw BoardError(boardString("无法建立 WebRTC 通道。"))
-            default: try await Task.sleep(nanoseconds: 100_000_000)
-            }
+        let videoTrack = peer.transceivers.compactMap { $0.receiver.track as? RTCVideoTrack }.first
+        if let videoTrack, let tracker {
+            videoTrack.isEnabled = true
+            videoTrack.add(tracker)
         }
-        throw BoardError(boardString("WebRTC 连接超时。"))
+        let connectUntil = Date().addingTimeInterval(8)
+        do {
+            while Date() < connectUntil {
+                try Task.checkCancellation()
+                if peer.connectionState == .connected || peer.iceConnectionState == .connected || peer.iceConnectionState == .completed {
+                    return (peer, videoTrack)
+                }
+                if peer.connectionState == .failed || peer.connectionState == .closed || peer.iceConnectionState == .failed || peer.iceConnectionState == .closed {
+                    throw BoardError(boardString("无法建立 WebRTC 通道。"))
+                }
+                try await Task.sleep(nanoseconds: 100_000_000)
+            }
+            throw BoardError(boardString("WebRTC 连接超时。"))
+        } catch {
+            if let videoTrack, let tracker { videoTrack.remove(tracker) }
+            throw error
+        }
     }
 
     private func closeRTC() {

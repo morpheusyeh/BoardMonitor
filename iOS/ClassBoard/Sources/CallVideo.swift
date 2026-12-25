@@ -18,8 +18,8 @@ final class NativeVideoHealth: NSObject, RTCVideoRenderer {
     var stalled: Bool {
         lock.lock()
         defer { lock.unlock() }
-        // 首帧未到达时更快回退 HTTPS/重试，避免公网长时间黑屏等待。
-        let limit: TimeInterval = received ? 7.5 : 4.5
+        // 首帧等待留足公网 TURN/DTLS 与首个关键帧到达时间，避免刚建连就误判黑屏回退。
+        let limit: TimeInterval = received ? 7.5 : 8.0
         return ProcessInfo.processInfo.systemUptime - lastFrame > limit
     }
 
@@ -39,11 +39,43 @@ final class NativeVideoHealth: NSObject, RTCVideoRenderer {
     }
 
     func renderFrame(_ frame: RTCVideoFrame?) {
-        guard frame != nil else { return }
+        guard let frame else { return }
         lock.lock()
         received = true
         lastFrame = ProcessInfo.processInfo.systemUptime
+        if frame.width > 0 && frame.height > 0 {
+            dimensions = CGSize(width: Int(frame.width), height: Int(frame.height))
+        }
         lock.unlock()
+    }
+}
+
+// 显式托管 RTCMTLVideoView 布局，避免 SwiftUI GeometryReader/ScrollView 初始 0x0 尺寸导致 Metal 画布黑屏不刷新。
+final class NativeRTCVideoContainer: UIView {
+    let videoView: RTCMTLVideoView = {
+        let view = RTCMTLVideoView(frame: .zero)
+        view.videoContentMode = .scaleAspectFit
+        view.backgroundColor = .black
+        view.clipsToBounds = true
+        return view
+    }()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        addSubview(videoView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if videoView.frame != bounds {
+            videoView.frame = bounds
+            videoView.setNeedsLayout()
+        }
     }
 }
 
@@ -56,22 +88,23 @@ struct NativeRTCVideo: UIViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    func makeUIView(context: Context) -> RTCMTLVideoView {
-        let view = RTCMTLVideoView(frame: .zero)
-        view.videoContentMode = .scaleAspectFit
-        return view
+    func makeUIView(context: Context) -> NativeRTCVideoContainer {
+        NativeRTCVideoContainer(frame: .zero)
     }
 
-    func updateUIView(_ view: RTCMTLVideoView, context: Context) {
+    func updateUIView(_ container: NativeRTCVideoContainer, context: Context) {
+        container.setNeedsLayout()
         let current = context.coordinator.track
         guard current !== track else { return }
-        current?.remove(view)
-        track.add(view)
+        current?.remove(container.videoView)
+        track.isEnabled = true
+        track.add(container.videoView)
         context.coordinator.track = track
     }
 
-    static func dismantleUIView(_ view: RTCMTLVideoView, coordinator: Coordinator) {
-        coordinator.track?.remove(view)
+    static func dismantleUIView(_ container: NativeRTCVideoContainer, coordinator: Coordinator) {
+        coordinator.track?.remove(container.videoView)
+        coordinator.track = nil
     }
 }
 
