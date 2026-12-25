@@ -7049,6 +7049,7 @@ struct BoardStatusEvent: Identifiable, Hashable {
     @AppStorage("appearance.family") private var family = BoardColorFamily.ocean
     @AppStorage("appearance.textTone") private var textTone = BoardTextTone.system
     @AppStorage("teacher.inbox.boardStatusExpanded") private var boardStatusExpanded = false
+    @AppStorage("notify.localBoardStatus") private var localBoardStatusNotify = true
 
     private var accountSummary: String {
         if board.hasSchoolSession {
@@ -7130,6 +7131,7 @@ struct BoardStatusEvent: Identifiable, Hashable {
                 }
                 Section(boardString("通知")) {
                     BackgroundRefreshSettingsRow(hasSchoolRooms: board.rooms.contains { $0.roomId != nil && !$0.token.isEmpty })
+                    Toggle(boardString("本机推送白板状态"), isOn: $localBoardStatusNotify)
                     if let room = board.connection, room.roomId != nil {
                         DisclosureGroup(boardString("白板状态通知"), isExpanded: $boardStatusExpanded) {
                             BoardStatusNotifyFields(board: board, room: room)
@@ -8763,6 +8765,7 @@ private struct BoardHelp: View {
 
     nonisolated static func postBoardStatusNotifications(_ events: [BoardStatusEvent], originKey: String) async {
         guard !events.isEmpty else { return }
+        if UserDefaults.standard.object(forKey: "notify.localBoardStatus") as? Bool == false { return }
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
