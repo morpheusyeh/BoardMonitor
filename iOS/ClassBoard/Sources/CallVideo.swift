@@ -9,6 +9,12 @@ final class NativeVideoHealth: NSObject, RTCVideoRenderer {
 
     private var received = false
 
+    func resetStart() {
+        lock.lock()
+        if !received { lastFrame = ProcessInfo.processInfo.systemUptime }
+        lock.unlock()
+    }
+
     var hasFrame: Bool {
         lock.lock()
         defer { lock.unlock() }

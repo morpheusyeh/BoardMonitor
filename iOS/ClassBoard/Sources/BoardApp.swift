@@ -899,7 +899,7 @@ private actor PreviewVideo {
         return value
     }
 
-    func barkSettings(_ room: Connection, command: String) async throws -> Bool {
+    func barkSettings(_ room: Connection, command: String) async throws -> (enabled: Bool, includeContent: Bool) {
         guard room.base.scheme == "https", !room.token.isEmpty,
               var origin = URLComponents(url: room.base, resolvingAgainstBaseURL: false) else {
             throw BoardError(boardString("请先登录学校教师账号。"))
@@ -915,11 +915,10 @@ private actor PreviewVideo {
         try Task.checkCancellation()
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200:
-            switch String(decoding: data, as: UTF8.self) {
-            case "enabled": return true
-            case "disabled": return false
-            default: break
-            }
+            let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if text == "disabled" { return (false, false) }
+            if text == "enabled\n1" { return (true, true) }
+            if text == "enabled\n0" || text == "enabled" { return (true, false) }
         case 400: throw BoardError(boardString("Bark 推送地址无效。"))
         case 403: throw BoardError(boardString("请重新登录学校账号。"))
         case 404: throw BoardError(boardString("请更新学校服务器以启用 Bark。"))
@@ -1843,9 +1842,9 @@ private actor PreviewVideo {
 @MainActor private struct ClassroomAppGuard: View {
     @ObservedObject var board: BoardControl
     let room: Connection
-    // 目录顺序与协议编号分开，保留四个自定义槽位，停用 4 至 6。
-    private let appIds = [0,1,2,3,11,7,8,9,10]
-    private let apps = ["Chrome","Edge","QQ","微信","抖音","自定义 1","自定义 2","自定义 3","自定义 4"]
+    // 目录顺序与协议编号分开，含希沃相关软件（12）与十个自定义槽位（7-10、13-18），停用 4 至 6。
+    private let appIds = [0,1,2,3,11,12,7,8,9,10,13,14,15,16,17,18]
+    private let apps = ["Chrome","Edge","QQ","微信","抖音","希沃相关软件","自定义 1","自定义 2","自定义 3","自定义 4","自定义 5","自定义 6","自定义 7","自定义 8","自定义 9","自定义 10"]
     private let actions = ["查询状态","加入限制","限制 10 分钟","限制 30 分钟","限制 45 分钟","限制 90 分钟","放行 5 分钟","放行 10 分钟","放行 30 分钟","解除限制","仅关闭一次","目录内仅允许此应用 45 分钟","解除全部应用限制"]
     private let codes = ["?","add","10","30","45","90","+5","+10","+30","0","now","!45","all"]
     @State private var slot = 0
@@ -6510,6 +6509,7 @@ struct BoardStatusEvent: Identifiable, Hashable {
     let room: Connection
     @State private var barkAddress = ""
     @State private var barkEnabled: Bool?
+    @State private var barkIncludeContent = false
     @State private var barkBusy = false
     @State private var barkStatus = ""
 
@@ -6524,12 +6524,17 @@ struct BoardStatusEvent: Identifiable, Hashable {
                 Task { await saveBark() }
             }.disabled(barkBusy || barkAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             if barkEnabled == true {
+                Toggle(boardString("推送消息内容"), isOn: Binding(
+                    get: { barkIncludeContent },
+                    set: { next in Task { await updateBark(next ? "content\n1" : "content\n0") } }
+                ))
+                .disabled(barkBusy)
                 BoardRowButton(boardString("关闭 Bark"), role: .destructive) { Task { await updateBark("disable") } }
                     .disabled(barkBusy)
             }
             if barkBusy { ProgressView() }
             if !barkStatus.isEmpty { Text(barkStatus).font(.footnote).foregroundStyle(.secondary) }
-            Text(boardString("在 Bark App 复制 api.day.app 的推送地址。启用后，仅发送班级名称到 Bark，不推送消息正文。"))
+            Text(boardString("在 Bark App 复制 api.day.app 的推送地址。白板上线/下线始终直接推送状态内容；白板来信和教师私聊可手动控制是否推送正文。"))
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .task { await updateBark("status") }
@@ -6554,8 +6559,10 @@ struct BoardStatusEvent: Identifiable, Hashable {
         barkStatus = ""
         defer { barkBusy = false }
         do {
-            barkEnabled = try await board.barkSettings(room, command: command)
-            if command != "status" { barkAddress = "" }
+            let state = try await board.barkSettings(room, command: command)
+            barkEnabled = state.enabled
+            barkIncludeContent = state.includeContent
+            if command.hasPrefix("set\n") || command == "disable" { barkAddress = "" }
         } catch {
             if !Task.isCancelled { barkStatus = error.localizedDescription }
         }
@@ -7318,10 +7325,10 @@ private struct BoardHelp: View {
                 }
                 // 同步检查白板上线/下线状态通知，前台开启时通过系统横幅提示。
                 if let origin = source.serverOrigin,
-                   let notifyOn = try? await board.bootNotifySettings(source, command: "get"),
+                   let notifyOn = try? await board.bootNotifySettings(source, command: "status"),
                    !Task.isCancelled {
                     if let events = try? await board.boardStatusEvents(source), !Task.isCancelled {
-                        let sKey = "board.status.seq." + origin.absoluteString
+                        let sKey = "board.status.seq." + origin.absoluteString + "|" + String(source.token.prefix(8))
                         let latest = events.map(\.id).max() ?? 0
                         let prev = defaults.string(forKey: sKey).flatMap { Int64($0) }
                         if prev == nil {
@@ -8261,7 +8268,7 @@ private struct BoardHelp: View {
             if !Task.isCancelled,
                let notifyOn = try? await fetchBootNotify(session: session, origin: origin, token: source.token),
                let events = try? await fetchBoardStatusEvents(session: session, origin: origin, token: source.token) {
-                let sKey = "board.status.seq." + origin.absoluteString
+                let sKey = "board.status.seq." + origin.absoluteString + "|" + String(source.token.prefix(8))
                 let latest = events.map(\.id).max() ?? 0
                 let prev = defaults.string(forKey: sKey).flatMap { Int64($0) }
                 if prev == nil {
@@ -8299,10 +8306,10 @@ private struct BoardHelp: View {
         request.httpMethod = "POST"
         request.setValue("1", forHTTPHeaderField: "X-Board-Client")
         request.setValue(token, forHTTPHeaderField: "X-Board-Key")
-        request.httpBody = Data("get".utf8)
+        request.httpBody = Data("status".utf8)
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return false }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "on"
     }
 
@@ -8313,7 +8320,7 @@ private struct BoardHelp: View {
         request.setValue(token, forHTTPHeaderField: "X-Board-Key")
         let (data, response) = try await session.data(for: request)
         try Task.checkCancellation()
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { row in
             let p = row.split(separator: "\t", omittingEmptySubsequences: false)
             guard p.count >= 5, let id = Int64(p[0]), let ts = Double(p[4]) else { return nil }

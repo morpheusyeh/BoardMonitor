@@ -676,20 +676,21 @@ enum VideoRoute: String, CaseIterable {
             do {
                 let tracker = video ? NativeVideoHealth() : nil
                 let (peer, track) = try await connectRTC(room, id: id, video: video, sequence: sequence, tracker: tracker)
-                try Task.checkCancellation()
-                if video && track == nil { throw BoardError(boardString("白板 WebRTC 视频不可用。")) }
-                let mic = microphone
-                if !video {
-                    disableMicrophone()
-                    playbackGeneration += 1
-                    queuedSamples = 0
-                    player.stop()
-                    engine.stop()
-                }
+                do {
+                    try Task.checkCancellation()
+                    if video && track == nil { throw BoardError(boardString("白板 WebRTC 视频不可用。")) }
+                    let mic = microphone
+                    if !video {
+                        disableMicrophone()
+                        playbackGeneration += 1
+                        queuedSamples = 0
+                        player.stop()
+                        engine.stop()
+                    }
 
-                if video, let track, let tracker {
-                    // 观察者已在 setRemoteDescription 后提前挂载，避免漏接 DTLS 刚通时的首个关键帧。
-                    do {
+                    if video, let track, let tracker {
+                        // 建连完成后重置首帧等待起点，避免公网 TURN/信令耗时计入卡顿超时。
+                        tracker.resetStart()
                         while !tracker.hasFrame {
                             try Task.checkCancellation()
                             guard ready, rtcConnection === peer, !tracker.stalled,
@@ -699,19 +700,19 @@ enum VideoRoute: String, CaseIterable {
                         }
                         try Task.checkCancellation()
                         guard ready, rtcConnection === peer else { throw URLError(.cancelled) }
-                    } catch {
-                        track.remove(tracker)
-                        throw error
+                        health = tracker
+                        rtcVideo = track
+                        frame = nil
                     }
-                    health = tracker
-                    rtcVideo = track
-                    frame = nil
-                }
-                applyOutputMute()
-                rtcConnected = true
-                if !video {
-                    RTCAudioSession.sharedInstance().isAudioEnabled = true
-                    if mic { enableMicrophone() }
+                    applyOutputMute()
+                    rtcConnected = true
+                    if !video {
+                        RTCAudioSession.sharedInstance().isAudioEnabled = true
+                        if mic { enableMicrophone() }
+                    }
+                } catch {
+                    if let track, let tracker, health !== tracker { track.remove(tracker) }
+                    throw error
                 }
                 status = boardString("WebRTC 通话中")
 
@@ -845,6 +846,7 @@ enum VideoRoute: String, CaseIterable {
         }
         let videoTrack = peer.transceivers.compactMap { $0.receiver.track as? RTCVideoTrack }.first
         if let videoTrack, let tracker {
+            tracker.resetStart()
             videoTrack.isEnabled = true
             videoTrack.add(tracker)
         }
