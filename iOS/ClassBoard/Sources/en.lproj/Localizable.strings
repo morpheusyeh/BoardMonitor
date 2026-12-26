@@ -1000,3 +1000,25 @@
 "仅关闭一次" = "Close once";
 "目录内仅允许此应用 45 分钟" = "Allow only this app in the catalog for 45 min";
 "解除全部应用限制" = "Clear all app restrictions";
+
+"存储管理" = "Storage";
+"全部可清理缓存（所有账号）" = "All disposable caches (all accounts)";
+"临时文件（超过一天）" = "Temporary files older than one day";
+"旧版共享发送副本（所有账号）" = "Legacy sent copies (all accounts)";
+"教师私聊" = "Teacher chats";
+"缓存保留时间" = "Cache retention";
+"缓存空间上限" = "Cache limit";
+"不限" = "Unlimited";
+"7 天" = "7 days";
+"30 天" = "30 days";
+"90 天" = "90 days";
+"长期保留" = "Keep forever";
+"清理本机数据？" = "Clear local data?";
+"仅清理本机副本。全部缓存涉及所有账号，不含旧版发送副本。不会删除服务器消息、草稿或个人素材。" = "Only local copies are cleared. All caches includes all accounts but excludes legacy sent copies. Server messages, drafts and saved materials are kept.";
+"清理失败，请重试" = "Could not clear storage. Try again.";
+"应用清理规则" = "Apply cleanup rules";
+"清理" = "Clear";
+"语音临时文件" = "Temporary voice files";
+"图片临时文件" = "Temporary photos";
+"文件临时副本" = "Temporary attachments";
+"自动清理按文件最后更新时间执行，缩小上限可能立即清理旧缓存。" = "Age is based on file modification time. Lowering the limit may immediately remove older caches.";

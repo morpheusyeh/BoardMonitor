@@ -4111,6 +4111,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         }
         // 先拿到本次授权快照，再按摘要复用首屏，避免显示已撤权教室。
         .task {
+            InboxLocalCache.io.async { InboxLocalCache.trim() }
             await refresh()
             await pollClassList()
         }
@@ -5341,7 +5342,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             classrooms.removeAll { !ids.contains($0.id) || $0.source.token != session }
             // 只等待目标班首屏。其余授权班级保留入口和空摘要，由列表轮询补齐。
             let direct = noticeClose != nil && !routedNotice && initialDM == nil && ids.contains(initialRoom.base)
-            let cached = InboxLocalCache.load(for: room).classrooms
+            let cached = await InboxLocalCache.load(for: room).classrooms
+            guard !Task.isCancelled, session == room.token, version == historyVersion else { return }
             for item in snapshot {
                 let source = item.source
                 if direct && source.base != initialRoom.base {
@@ -5784,7 +5786,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             }
         }
         .task {
-            let cached = InboxLocalCache.loadDM(for: room, peerID: peerID)
+            let cached = await InboxLocalCache.loadDM(for: room, peerID: peerID)
+            guard !Task.isCancelled else { return }
             if !cached.isEmpty {
                 messages = cached
                 loading = false
@@ -6162,6 +6165,98 @@ private enum InboxLocalCache {
         var dmHistories: [String: [CachedDM]] = [:]
     }
 
+    // 快照写入、退出清理、手动清理共用串行队列，避免整份 JSON 的并发更新互相覆盖。
+    static let io = DispatchQueue(label: "classboard.inbox.storage", qos: .utility)
+    struct Part: Identifiable {
+        let id: String
+        let title: String
+        let bytes: Int64
+        var files: [URL] = []
+        var roomID: String? = nil
+    }
+
+    private static func groups() -> [String: [URL]] {
+        let fm = FileManager.default
+        var result: [String: [URL]] = [:]
+        for dir in fm.urls(for: .cachesDirectory, in: .userDomainMask) + [fm.temporaryDirectory] {
+            let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey])) ?? []
+            for url in files {
+                guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .isSymbolicLinkKey]),
+                      info.isSymbolicLink != true else { continue }
+                let name = url.lastPathComponent
+                if dir == fm.temporaryDirectory {
+                    guard let date = info.contentModificationDate, date.timeIntervalSinceNow < -86400,
+                          name.range(of: #"^cb-(voice|photo|file|dl|dm|dm-img|dm-file)-[A-Fa-f0-9-]{36}(\.[^/]+)?$"#, options: .regularExpression) != nil else { continue }
+                    let type = name.hasPrefix("cb-voice-") ? "语音临时文件" :
+                        (name.hasPrefix("cb-photo-") || name.hasPrefix("cb-dm-img-") ? "图片临时文件" : "文件临时副本")
+                    result[type, default: []].append(url)
+                } else if info.isRegularFile == true && name.range(of: #"^classboard-inbox-v2-[a-f0-9]{24}\.json$"#, options: .regularExpression) != nil {
+                    result["chat", default: []].append(url)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func size(_ url: URL) -> Int64 {
+        guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey, .isSymbolicLinkKey]), info.isSymbolicLink != true else { return 0 }
+        if info.isDirectory == true {
+            let items = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+            return items.reduce(Int64(0)) { $0 + size($1) }
+        }
+        return Int64(info.fileSize ?? 0)
+    }
+
+    static func trim() {
+        let prefs = UserDefaults.standard
+        let days = prefs.object(forKey: "storage.days") as? Int ?? 30
+        let cap = Int64(prefs.object(forKey: "storage.mb") as? Int ?? 512) * 1048576
+        let items = groups().values.flatMap { $0 }.map { url in
+            (url, (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date(), size(url))
+        }.sorted { $0.1 < $1.1 }
+        var total = items.reduce(Int64(0)) { $0 + $1.2 }
+        for (url, date, bytes) in items where (days > 0 && date.timeIntervalSinceNow < -Double(days)*86400) || (cap > 0 && total > cap) {
+            do { try FileManager.default.removeItem(at: url); total -= bytes } catch { continue }
+        }
+    }
+
+    static func manage(_ room: Connection?, removing part: Part?) throws -> [Part] {
+        let fm = FileManager.default
+        if let part {
+            if let key = part.roomID, let room, let url = fileURL(for: room) {
+                var snap = try JSONDecoder().decode(Snapshot.self, from: Data(contentsOf: url))
+                if key.isEmpty { snap.dmPeers = []; snap.dmHistories = [:] }
+                else { snap.classrooms.removeAll { $0.base == key } }
+                try JSONEncoder().encode(snap).write(to: url, options: .atomic)
+            }
+            for url in part.files where fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+        }
+        trim()
+        let grouped = groups()
+        var parts: [Part] = []
+        func add(_ label: String, _ urls: [URL]) {
+            parts.append(Part(id: label, title: boardString(label), bytes: urls.reduce(0) { $0 + size($1) }, files: urls))
+        }
+        add("全部可清理缓存（所有账号）", grouped.values.flatMap { $0 })
+        for key in grouped.keys.sorted() where key != "chat" { add(key, grouped[key] ?? []) }
+        // 无法判定旧共享副本所属账号，单独确认，永不纳入自动回收。
+        if let legacy = fm.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent("SentArchive"),
+           fm.fileExists(atPath: legacy.path) { add("旧版共享发送副本（所有账号）", [legacy]) }
+        if let room {
+            let snap = readSnapshot(for: room)
+            let encoder = JSONEncoder()
+            for c in snap.classrooms {
+                let title = [c.alias,c.name].compactMap { $0 }.first { !$0.isEmpty } ?? c.base
+                parts.append(Part(id: c.base, title: title, bytes: Int64(try encoder.encode(c).count), roomID: c.base))
+            }
+            if !snap.dmPeers.isEmpty || !snap.dmHistories.isEmpty {
+                let count = try encoder.encode(snap.dmPeers).count + encoder.encode(snap.dmHistories).count
+                parts.append(Part(id: "dm", title: boardString("教师私聊"), bytes: Int64(count), roomID: ""))
+            }
+        }
+        return parts
+    }
+
     private static func fileURL(for room: Connection) -> URL? {
         guard let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
         let raw = (room.serverOrigin?.absoluteString ?? "") + "|" + room.token
@@ -6170,7 +6265,7 @@ private enum InboxLocalCache {
     }
 
     static func clear(for room: Connection) {
-        if let url = fileURL(for: room) { try? FileManager.default.removeItem(at: url) }
+        io.async { if let url = fileURL(for: room) { try? FileManager.default.removeItem(at: url) } }
     }
 
     private static func readSnapshot(for room: Connection) -> Snapshot {
@@ -6181,11 +6276,20 @@ private enum InboxLocalCache {
 
     private static func writeSnapshot(_ snap: Snapshot, for room: Connection) {
         guard let url = fileURL(for: room), let data = try? JSONEncoder().encode(snap) else { return }
+        if (try? Data(contentsOf: url)) == data { return }
         try? data.write(to: url, options: .atomic)
+        trim()
     }
 
-    static func load(for room: Connection) -> (classrooms: [NativeInbox.ClassroomInbox], dmPeers: [TeacherDMPeer]) {
-        let snap = readSnapshot(for: room)
+    // 读取也排在同一队列上，等待写入完成时不阻塞界面。
+    private static func snapshot(for room: Connection) async -> Snapshot {
+        await withCheckedContinuation { continuation in
+            io.async { continuation.resume(returning: readSnapshot(for: room)) }
+        }
+    }
+
+    static func load(for room: Connection) async -> (classrooms: [NativeInbox.ClassroomInbox], dmPeers: [TeacherDMPeer]) {
+        let snap = await snapshot(for: room)
         let rooms: [NativeInbox.ClassroomInbox] = snap.classrooms.compactMap { c in
             guard let url = URL(string: c.base) else { return nil }
             let conn = Connection(base: url, pin: "", token: room.token, name: c.name, alias: c.alias)
@@ -6209,8 +6313,7 @@ private enum InboxLocalCache {
     }
 
     static func save(for room: Connection, classrooms: [NativeInbox.ClassroomInbox], dmPeers: [TeacherDMPeer]) {
-        var snap = readSnapshot(for: room)
-        snap.classrooms = classrooms.map { c in
+        let cachedRooms = classrooms.map { c in
             let entries = (c.entries ?? []).prefix(120).map {
                 CachedEntry(id: $0.id, time: $0.date.timeIntervalSince1970, text: $0.text,
                             hasImage: $0.hasImage, media: $0.media.map { CachedMedia($0) }, broadcast: $0.broadcast)
@@ -6223,16 +6326,21 @@ private enum InboxLocalCache {
             return CachedClassroom(base: c.source.base.absoluteString, name: c.source.name, alias: c.source.alias,
                                    stamp: c.stamp, entries: entries, replies: replies)
         }
-        snap.dmPeers = dmPeers.map {
+        let peers = dmPeers.map {
             CachedPeer(id: $0.id, name: $0.name, preview: $0.latestPreview, stamp: $0.stamp,
                        latestSeq: $0.latestSeq, latestInSeq: $0.latestInSeq,
                        latestTime: $0.latestDate?.timeIntervalSince1970)
         }
-        writeSnapshot(snap, for: room)
+        io.async {
+            var snap = readSnapshot(for: room)
+            snap.classrooms = cachedRooms
+            snap.dmPeers = peers
+            writeSnapshot(snap, for: room)
+        }
     }
 
-    static func loadDM(for room: Connection, peerID: String) -> [TeacherDMMessage] {
-        let snap = readSnapshot(for: room)
+    static func loadDM(for room: Connection, peerID: String) async -> [TeacherDMMessage] {
+        let snap = await snapshot(for: room)
         return (snap.dmHistories[peerID] ?? []).map {
             TeacherDMMessage(id: $0.id, date: Date(timeIntervalSince1970: $0.time), outgoing: $0.outgoing,
                              quoteSeq: $0.quoteSeq, readAt: $0.readAt, text: $0.text, media: $0.media?.toRef())
@@ -6240,13 +6348,16 @@ private enum InboxLocalCache {
     }
 
     static func saveDM(for room: Connection, peerID: String, messages: [TeacherDMMessage]) {
-        var snap = readSnapshot(for: room)
-        snap.dmHistories[peerID] = messages.prefix(150).map {
+        let history = messages.prefix(150).map {
             CachedDM(id: $0.id, quoteSeq: $0.quoteSeq, time: $0.date.timeIntervalSince1970,
                      outgoing: $0.outgoing, readAt: $0.readAt, text: $0.text,
                      media: $0.media.map { CachedMedia($0) })
         }
-        writeSnapshot(snap, for: room)
+        io.async {
+            var snap = readSnapshot(for: room)
+            snap.dmHistories[peerID] = history
+            writeSnapshot(snap, for: room)
+        }
     }
 }
 
@@ -6968,6 +7079,71 @@ struct BoardStatusEvent: Identifiable, Hashable {
 
 }
 
+@MainActor private struct StorageManagement: View {
+    let room: Connection?
+    @AppStorage("storage.days") private var days = 30
+    @AppStorage("storage.mb") private var cap = 512
+    @State private var parts: [InboxLocalCache.Part] = []
+    @State private var pending: InboxLocalCache.Part?
+    @State private var busy = false
+    @State private var failed = false
+
+    private func reload(_ part: InboxLocalCache.Part? = nil) {
+        guard !busy else { return }
+        busy = true
+        let source = room
+        InboxLocalCache.io.async {
+            let result = try? InboxLocalCache.manage(source, removing: part)
+            DispatchQueue.main.async {
+                if let result { parts = result }
+                failed = result == nil
+                busy = false
+            }
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Picker(boardString("缓存保留时间"), selection: $days) {
+                    ForEach([7,30,90,0], id: \.self) { d in
+                        Text(boardString(d == 0 ? "长期保留" : "\(d) 天")).tag(d)
+                    }
+                }
+                Picker(boardString("缓存空间上限"), selection: $cap) {
+                    ForEach([256,512,1024,2048,0], id: \.self) { value in
+                        Text(value == 0 ? boardString("不限") : "\(value) MB").tag(value)
+                    }
+                }
+            } footer: { Text(boardString("自动清理按文件最后更新时间执行，缩小上限可能立即清理旧缓存。")) }
+            Section {
+                if busy { ProgressView() }
+                if failed { Button(boardString("清理失败，请重试")) { reload() } }
+                ForEach(parts) { part in
+                    Button { pending = part } label: {
+                        HStack {
+                            Text(part.title).foregroundStyle(.primary)
+                            Spacer()
+                            Text(ByteCountFormatter.string(fromByteCount: part.bytes, countStyle: .file))
+                                .monospacedDigit()
+                        }.frame(minHeight: 44)
+                    }.disabled(part.bytes == 0)
+                }
+            } footer: { Text(boardString("仅清理本机副本。全部缓存涉及所有账号，不含旧版发送副本。不会删除服务器消息、草稿或个人素材。")) }
+        }
+        .disabled(busy)
+        .navigationTitle(boardString("存储管理"))
+        .onAppear { reload() }
+        .onChange(of: days) { _ in reload() }
+        .onChange(of: cap) { _ in reload() }
+        .alert(item: $pending) { item in
+            Alert(title: Text(boardString("清理本机数据？")), message: Text(item.title),
+                  primaryButton: .destructive(Text(boardString("清理"))) { reload(item) },
+                  secondaryButton: .cancel(Text(boardString("取消"))))
+        }
+    }
+}
+
 @MainActor private struct BoardSettings: View {
     @ObservedObject var board: BoardControl
     @Environment(\.dismiss) private var dismiss
@@ -7001,6 +7177,11 @@ struct BoardStatusEvent: Identifiable, Hashable {
                             Text(accountSummary).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
+                }
+                Section {
+                    NavigationLink {
+                        StorageManagement(room: board.rooms.first { $0.serverOrigin == board.schoolOrigin && $0.token == board.schoolToken && !$0.token.isEmpty })
+                    } label: { Label(boardString("存储管理"), systemImage: "internaldrive") }
                 }
                 Section(boardString("语言")) {
                     Picker(boardString("界面语言"), selection: $language) {
