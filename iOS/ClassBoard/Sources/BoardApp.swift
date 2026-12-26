@@ -4112,57 +4112,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             } else {
                 NavigationStack(path: $inboxPath) {
                     List {
-                        Section {
-                            InboxClassControls(board: board, room: room)
-                                .id(room.inboxKey)
-                                .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
-                        }
-                        // 教师对话排在班级对话上面，放在同一列表中，各自支持点击展开/收缩并持久化状态。
-                        Section {
-                            HStack {
-                                sectionToggleRow(title: boardString("教师对话"), expanded: $dmExpanded, unread: hasUnreadDM)
-                                Button {
-                                    showFriendsSheet = true
-                                } label: {
-                                    Label(boardString("加好友"), systemImage: "person.badge.plus")
-                                        .font(.caption.weight(.medium))
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 6, trailing: 12))
-                            if dmExpanded {
-                                if dmPeers.isEmpty && !loading {
-                                    Text(boardString("暂无好友，点击右侧「加好友」添加教师")).font(.subheadline).foregroundStyle(.secondary)
-                                        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-                                } else {
-                                    ForEach(dmPeers) { peer in
-                                        NavigationLink(value: InboxRoute.dm(peer.id, peer.name)) { dmPeerRow(peer) }
-                                            .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-                                    }
-                                }
-                            }
-                            sectionToggleRow(title: boardString("班级对话"), expanded: $roomsExpanded, unread: hasUnreadRooms)
-                                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 6, trailing: 12))
-                            if roomsExpanded {
-                                if loading { ProgressView(boardString("正在读取")).listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)) }
-                                if !error.isEmpty { Label(error, systemImage: "exclamationmark.circle").listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)) }
-                                else if !loading && classrooms.isEmpty {
-                                    Text(boardString("暂无授权班级")).foregroundStyle(.secondary)
-                                        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-                                }
-                                ForEach(Self.sortClassrooms(classrooms)) { group in
-                                    NavigationLink(value: InboxRoute.room(group.id)) { classroomRow(group) }
-                                        .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
-                                }
-                            }
-                        }
-                        Section {
-                            DisclosureGroup(boardString("白板状态通知"), isExpanded: $boardStatusExpanded) {
-                                BoardStatusNotifyFields(board: board, room: room, refreshTrigger: statusRefreshTick)
-                            }
-                            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
-                        }
+                        inboxListSections
                     }
                     .listStyle(.plain)
                     .scrollContentBackground(.hidden)
@@ -4209,6 +4159,73 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             Button(boardString("删除"), role: .destructive) { Task { await delete(entry) } }
             Button(boardString("取消"), role: .cancel) {}
         } message: { _ in Text(boardString("消息将从当前学校账号的收件箱移除。")) }
+    }
+
+    @ViewBuilder private var inboxListSections: some View {
+        Section {
+            InboxClassControls(board: board, room: room)
+                .id(room.inboxKey)
+                .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
+        }
+        Section {
+            dmListRows
+            classroomListRows
+        }
+        Section {
+            DisclosureGroup(boardString("白板状态通知"), isExpanded: $boardStatusExpanded) {
+                BoardStatusNotifyFields(board: board, room: room, refreshTrigger: statusRefreshTick)
+            }
+            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+        }
+    }
+
+    @ViewBuilder private var dmListRows: some View {
+        HStack {
+            sectionToggleRow(title: boardString("教师对话"), expanded: $dmExpanded, unread: hasUnreadDM)
+            Button {
+                showFriendsSheet = true
+            } label: {
+                Label(boardString("加好友"), systemImage: "person.badge.plus")
+                    .font(.caption.weight(.medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 6, trailing: 12))
+        if dmExpanded {
+            if dmPeers.isEmpty && !loading {
+                Text(boardString("暂无好友，点击右侧「加好友」添加教师"))
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            } else {
+                ForEach(dmPeers) { peer in
+                    NavigationLink(value: InboxRoute.dm(peer.id, peer.name)) { dmPeerRow(peer) }
+                        .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private var classroomListRows: some View {
+        sectionToggleRow(title: boardString("班级对话"), expanded: $roomsExpanded, unread: hasUnreadRooms)
+            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 6, trailing: 12))
+        if roomsExpanded {
+            if loading {
+                ProgressView(boardString("正在读取"))
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            }
+            if !error.isEmpty {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            } else if !loading && classrooms.isEmpty {
+                Text(boardString("暂无授权班级")).foregroundStyle(.secondary)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+            }
+            ForEach(Self.sortClassrooms(classrooms)) { group in
+                NavigationLink(value: InboxRoute.room(group.id)) { classroomRow(group) }
+                    .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
+            }
+        }
     }
 
     // Telegram 风格聊天室配色（浅色：淡蓝绿画布 + 淡绿发出 + 纯白收到；深色：深海蓝画布 + 蓝绿发出 + 深灰蓝收到）。
