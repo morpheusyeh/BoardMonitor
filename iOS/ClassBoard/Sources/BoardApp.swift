@@ -4479,7 +4479,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             attempt = reply
             sending = true
             let originalDraft = draft
-            withAnimation(.easeOut(duration: 0.12)) { draft = "" }
+            draft = ""
             status = ""
             defer { sending = false }
             do {
@@ -4960,6 +4960,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     }
                     .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
                         let kb = Self.keyboardOverlap(from: note)
+                        guard abs(keyboardLift - kb.height) >= 0.5 else { return }
                         withAnimation(.easeOut(duration: max(0.18, kb.duration))) {
                             keyboardLift = kb.height
                             if kb.height > 0 {
@@ -4968,6 +4969,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+                        guard keyboardLift >= 0.5 else { return }
                         let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
                         withAnimation(.easeOut(duration: max(0.18, duration))) {
                             keyboardLift = 0
@@ -5734,16 +5736,17 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         let q = quoted?.id ?? 0
         let nonce = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         sending = true
-        editing = false
+        let originalDraft = draft
+        draft = ""
         Task {
             defer { sending = false }
             do {
                 _ = try await board.dmSend(for: room, peerID: peerID, quoteSeq: q, nonce: nonce, text: body)
-                draft = ""
                 quoted = nil
                 status = ""
                 await loadHistory()
             } catch {
+                draft = originalDraft
                 statusTone = .error
                 status = (error as? BoardError)?.message ?? boardString("发送失败，请重试。")
             }
@@ -5859,6 +5862,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
                     let kb = Self.keyboardOverlap(from: note)
+                    guard abs(keyboardLift - kb.height) >= 0.5 else { return }
                     withAnimation(.easeOut(duration: max(0.18, kb.duration))) {
                         keyboardLift = kb.height
                         if kb.height > 0 {
@@ -5867,6 +5871,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+                    guard keyboardLift >= 0.5 else { return }
                     let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
                     withAnimation(.easeOut(duration: max(0.18, duration))) {
                         keyboardLift = 0
@@ -9219,6 +9224,7 @@ private extension View {
 
     private let mem = NSCache<NSString, UIImage>()
     private var indexes: [String: [String: String]] = [:]
+    private var originKeyCache: [URL: String] = [:]
     private var syncingOrigins: Set<String> = []
 
     private init() {
@@ -9236,9 +9242,12 @@ private extension View {
     }
 
     private func originKey(_ origin: URL) -> String {
+        if let hit = originKeyCache[origin] { return hit }
         let s = origin.absoluteString.lowercased()
         let digest = SHA256.hash(data: Data(s.utf8))
-        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        originKeyCache[origin] = hex
+        return hex
     }
 
     private func originDir(_ origin: URL) -> URL {
