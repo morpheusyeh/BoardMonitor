@@ -11,6 +11,7 @@ on:
           - macos-15
           - macos-26
           - macos-26-intel
+          - macos-15-intel
 permissions:
   contents: write
 jobs:
@@ -20,7 +21,9 @@ jobs:
       run:
         working-directory: iOS
     steps:
+      # 检出长时间无响应时及时退出，便于更换构建机。
       - uses: actions/checkout@v5
+        timeout-minutes: 4
       - name: Compile for iPhone
         run: |
           set -eu
