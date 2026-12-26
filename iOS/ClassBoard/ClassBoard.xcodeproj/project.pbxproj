@@ -23,7 +23,7 @@
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "file";
 			"name" = "ClassBoardSans-Regular.ttf";
-			"path" = "../../Windows-Receiver/source/fonts/ClassBoardSans-Regular.ttf";
+			"path" = "Fonts/ClassBoardSans-Regular.ttf";
 			"sourceTree" = "SOURCE_ROOT";
 		};
 		"000000000000000000000043" = {
@@ -34,7 +34,7 @@
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "file";
 			"name" = "ClassBoardSans-Bold.ttf";
-			"path" = "../../Windows-Receiver/source/fonts/ClassBoardSans-Bold.ttf";
+			"path" = "Fonts/ClassBoardSans-Bold.ttf";
 			"sourceTree" = "SOURCE_ROOT";
 		};
 		"000000000000000000000044" = {
@@ -45,7 +45,7 @@
 			"isa" = "PBXFileReference";
 			"lastKnownFileType" = "text";
 			"name" = "OFL.txt";
-			"path" = "../../Windows-Receiver/source/fonts/OFL.txt";
+			"path" = "Fonts/OFL.txt";
 			"sourceTree" = "SOURCE_ROOT";
 		};
 		"000000000000000000000045" = {
