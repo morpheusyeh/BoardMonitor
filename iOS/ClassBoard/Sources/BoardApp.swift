@@ -6328,7 +6328,20 @@ private enum InboxLocalCache {
                 guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey, .isSymbolicLinkKey]),
                       info.isSymbolicLink != true else { continue }
                 let name = url.lastPathComponent
-                if dir == fm.temporaryDirectory {
+                if name == "ClassBoardAvatars" && dir != fm.temporaryDirectory {
+                    // 只扫描头像专用目录，索引与图片一起计入总量，不跨符号链接。
+                    let schools = (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+                    for school in schools {
+                        guard let attrs = try? school.resourceValues(forKeys: [.isDirectoryKey,.isSymbolicLinkKey]),
+                              attrs.isDirectory == true, attrs.isSymbolicLink != true else { continue }
+                        let items = (try? fm.contentsOfDirectory(at: school, includingPropertiesForKeys: nil)) ?? []
+                        for file in items where file.pathExtension == "img" || file.lastPathComponent == "index.json" {
+                            if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
+                                result["头像缓存", default: []].append(file)
+                            }
+                        }
+                    }
+                } else if dir == fm.temporaryDirectory {
                     guard let date = info.contentModificationDate, date.timeIntervalSinceNow < -86400,
                           name.range(of: #"^cb-(voice|photo|file|dl|dm|dm-img|dm-file)-[A-Fa-f0-9-]{36}(\.[^/]+)?$"#, options: .regularExpression) != nil else { continue }
                     let type = name.hasPrefix("cb-voice-") ? "语音临时文件" :
@@ -6351,6 +6364,14 @@ private enum InboxLocalCache {
         return Int64(info.fileSize ?? 0)
     }
 
+    private static func removeCacheItem(_ url: URL) throws {
+        if url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent == "ClassBoardAvatars" {
+            try AvatarDisk.shared.remove(url)
+        } else {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
     static func trim() {
         let prefs = UserDefaults.standard
         let days = prefs.object(forKey: "storage.days") as? Int ?? 30
@@ -6360,7 +6381,7 @@ private enum InboxLocalCache {
         }.sorted { $0.1 < $1.1 }
         var total = items.reduce(Int64(0)) { $0 + $1.2 }
         for (url, date, bytes) in items where (days > 0 && date.timeIntervalSinceNow < -Double(days)*86400) || (cap > 0 && total > cap) {
-            do { try FileManager.default.removeItem(at: url); total -= bytes } catch { continue }
+            do { try removeCacheItem(url); total -= bytes } catch { continue }
         }
     }
 
@@ -6373,7 +6394,7 @@ private enum InboxLocalCache {
                 else { snap.classrooms.removeAll { $0.base == key } }
                 try JSONEncoder().encode(snap).write(to: url, options: .atomic)
             }
-            for url in part.files where fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+            for url in part.files where fm.fileExists(atPath: url.path) { try removeCacheItem(url) }
         }
         trim()
         let grouped = groups()
@@ -9240,6 +9261,27 @@ private extension View {
 
 // MARK: - 聊天头像本地缓存、圆角显示、正方形裁剪器与设置项
 
+// 清理任务运行在存储队列，头像视图在主线程。锁内只作同步文件操作，不等待网络。
+private final class AvatarDisk: @unchecked Sendable {
+    static let shared = AvatarDisk()
+    private let lock = NSLock()
+    private var epoch = 0
+    var revision: Int {
+        lock.lock(); defer { lock.unlock() }
+        return epoch
+    }
+    func remove(_ url: URL) throws {
+        lock.lock(); defer { lock.unlock() }
+        try FileManager.default.removeItem(at: url)
+        epoch &+= 1
+        DispatchQueue.main.async { AvatarCache.shared.resetAfterCleanup() }
+    }
+    func commit(_ expected: Int, _ body: () -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        if epoch == expected { body() }
+    }
+}
+
 /// 头像本地持久化缓存：按服务器 origin 分目录存入 Caches/ClassBoardAvatars/<originHash>/，
 /// 通过 index.json 记录 target -> 服务端哈希，仅在哈希变化或本地缺失时拉取，避免重复下载。
 @MainActor final class AvatarCache: ObservableObject {
@@ -9250,6 +9292,15 @@ private extension View {
     private var indexes: [String: [String: String]] = [:]
     private var originKeyCache: [URL: String] = [:]
     private var syncingOrigins: Set<String> = []
+    private var lastReset = 0
+    func resetAfterCleanup() {
+        let current = AvatarDisk.shared.revision
+        guard lastReset != current else { return }
+        lastReset = current
+        indexes.removeAll()
+        mem.removeAllObjects()
+        version &+= 1
+    }
 
     private init() {
         mem.countLimit = 128
@@ -9350,7 +9401,10 @@ private extension View {
         guard !syncingOrigins.contains(key) else { return }
         syncingOrigins.insert(key)
         defer { syncingOrigins.remove(key) }
-        guard let remote = try? await board.avatarHashes(origin: origin, token: token) else { return }
+        resetAfterCleanup()
+        let revision = AvatarDisk.shared.revision
+        guard let remote = try? await board.avatarHashes(origin: origin, token: token),
+              revision == AvatarDisk.shared.revision else { return }
         var idx = loadIndex(origin)
         let dir = originDir(origin)
         var changed = false
@@ -9364,6 +9418,7 @@ private extension View {
 
         // 仅拉取新增或哈希变更的头像
         for (target, newHash) in remote {
+            guard revision == AvatarDisk.shared.revision else { return }
             let file = dir.appendingPathComponent(safeFileName(target, hash: newHash))
             if idx[target] == newHash && FileManager.default.fileExists(atPath: file.path) {
                 continue
@@ -9373,7 +9428,8 @@ private extension View {
             }
             if let data = try? await board.avatarGet(origin: origin, token: token, target: target),
                !data.isEmpty, let img = UIImage(data: data) {
-                try? data.write(to: file, options: .atomic)
+                AvatarDisk.shared.commit(revision) { try? data.write(to: file, options: .atomic) }
+                guard revision == AvatarDisk.shared.revision else { return }
                 idx[target] = newHash
                 let memKey = "\(key)|\(target)|\(newHash)" as NSString
                 mem.setObject(img, forKey: memKey)
@@ -9382,7 +9438,7 @@ private extension View {
         }
 
         if changed {
-            saveIndex(origin, idx)
+            AvatarDisk.shared.commit(revision) { saveIndex(origin, idx) }
             version &+= 1
         }
     }

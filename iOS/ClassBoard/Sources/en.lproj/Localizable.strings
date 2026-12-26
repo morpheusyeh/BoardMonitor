@@ -1001,6 +1001,7 @@
 "目录内仅允许此应用 45 分钟" = "Allow only this app in the catalog for 45 min";
 "解除全部应用限制" = "Clear all app restrictions";
 
+"头像缓存" = "Avatar cache";
 "存储管理" = "Storage";
 "全部可清理缓存（所有账号）" = "All disposable caches (all accounts)";
 "临时文件（超过一天）" = "Temporary files older than one day";
