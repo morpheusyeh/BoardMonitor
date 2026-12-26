@@ -985,6 +985,80 @@ private actor PreviewVideo {
         return list
     }
 
+    /// 拉取当前账号可见的所有头像哈希（本人、好友教师、授权教室），供本地缓存增量同步。
+    func avatarHashes(origin: URL, token: String) async throws -> [String: String] {
+        guard origin.scheme == "https", !token.isEmpty,
+              var comp = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
+            return [:]
+        }
+        comp.path = "/account/avatar-hashes"
+        guard let url = comp.url else { return [:] }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.setValue("1", forHTTPHeaderField: "X-Board-Client")
+        request.setValue(token, forHTTPHeaderField: "X-Board-Key")
+        let (data, response) = try await network.data(for: request)
+        try Task.checkCancellation()
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { return [:] }
+        var out: [String: String] = [:]
+        for line in String(decoding: data, as: UTF8.self).split(separator: "\n", omittingEmptySubsequences: true) {
+            let parts = line.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            if parts.count == 2 {
+                out[String(parts[0])] = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return out
+    }
+
+    /// 按目标标识（u:<uid> 或 r:<roomId>）下载头像二进制数据；404 返回 nil。
+    func avatarGet(origin: URL, token: String, target: String) async throws -> Data? {
+        guard origin.scheme == "https", !token.isEmpty, !target.isEmpty,
+              var comp = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        comp.path = "/account/avatar-get"
+        guard let url = comp.url else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "POST"
+        request.httpBody = Data(target.utf8)
+        request.setValue("1", forHTTPHeaderField: "X-Board-Client")
+        request.setValue(token, forHTTPHeaderField: "X-Board-Key")
+        let (data, response) = try await network.data(for: request)
+        try Task.checkCancellation()
+        guard let code = (response as? HTTPURLResponse)?.statusCode else { return nil }
+        if code == 404 { return nil }
+        guard code == 200, !data.isEmpty else { return nil }
+        return data
+    }
+
+    /// 上传或清空本人/教室头像（data 为空表示恢复默认 👽）；返回服务端新哈希或 "cleared"。
+    func avatarSet(origin: URL, token: String, target: String, data: Data) async throws -> String {
+        guard origin.scheme == "https", !token.isEmpty,
+              var comp = URLComponents(url: origin, resolvingAgainstBaseURL: false) else {
+            throw BoardError(boardString("请先登录学校教师账号。"))
+        }
+        comp.path = "/account/avatar-set"
+        guard let url = comp.url else { throw BoardError(boardString("服务器地址无效。")) }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.httpBody = data
+        request.setValue("1", forHTTPHeaderField: "X-Board-Client")
+        request.setValue(token, forHTTPHeaderField: "X-Board-Key")
+        request.setValue(target, forHTTPHeaderField: "X-Board-Target")
+        if !data.isEmpty {
+            request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        }
+        let (respData, response) = try await network.data(for: request)
+        try Task.checkCancellation()
+        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if code == 200 {
+            return String(decoding: respData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if code == 403 { throw BoardError(boardString("没有修改该头像的权限。")) }
+        if code == 413 { throw BoardError(boardString("头像文件过大，请重新裁剪。")) }
+        throw BoardError(boardString("头像上传失败，请稍后重试。"))
+    }
+
     /// 查询服务端与当前教室白板端的在线状态和版本号，供「关于课堂白板」页面展示。
     func fetchVersions(for room: Connection?) async -> (server: String, board: String) {
         guard let room else { return (boardString("未连接"), boardString("未选择教室")) }
@@ -4203,48 +4277,60 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
 
     private func dmPeerRow(_ peer: TeacherDMPeer) -> some View {
         let isUnread = peer.unread(origin: room.serverOrigin, token: room.token)
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(peer.name).font(.body.weight(.semibold)).lineLimit(1)
-                Spacer(minLength: 4)
-                if let date = peer.latestDate, !peer.latestPreview.isEmpty {
-                    Text(Self.compactRowTime(date)).font(.footnote).foregroundStyle(.secondary)
+        return HStack(spacing: 11) {
+            AvatarView(origin: room.serverOrigin, target: AvatarCache.userTarget(peer.id), size: 42)
+                .overlay(alignment: .topTrailing) {
+                    if isUnread {
+                        Circle().fill(Color.red).frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 1.5))
+                            .offset(x: 3, y: -3)
+                    }
                 }
-            }
-            if peer.latestDate != nil && !peer.latestPreview.isEmpty {
-                Text(peer.latestPreview).lineLimit(1).font(.body).foregroundStyle(.secondary)
-            } else {
-                Text(boardString("开始教师对话")).font(.body).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(peer.name).font(.body.weight(.semibold)).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let date = peer.latestDate, !peer.latestPreview.isEmpty {
+                        Text(Self.compactRowTime(date)).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if peer.latestDate != nil && !peer.latestPreview.isEmpty {
+                    Text(peer.latestPreview).lineLimit(1).font(.body).foregroundStyle(.secondary)
+                } else {
+                    Text(boardString("开始教师对话")).font(.body).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(.vertical, 3)
-        .padding(.leading, 14)
-        .overlay(alignment: .topLeading) {
-            if isUnread { Circle().fill(Color.red).frame(width: 8, height: 8).padding(.top, 5) }
-        }
         .accessibilityValue(isUnread ? boardString("未读") : "")
     }
 
     private func classroomRow(_ group: ClassroomInbox) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(group.source.label).font(.body.weight(.semibold)).lineLimit(1)
-                Spacer(minLength: 4)
-                if let latest = group.conversation.last {
-                    Text(Self.compactRowTime(latest.date)).font(.footnote).foregroundStyle(.secondary)
+        HStack(spacing: 11) {
+            AvatarView(origin: group.source.serverOrigin, target: group.source.roomId.map(AvatarCache.roomTarget) ?? "", size: 42)
+                .overlay(alignment: .topTrailing) {
+                    if group.unread {
+                        Circle().fill(Color.red).frame(width: 9, height: 9)
+                            .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 1.5))
+                            .offset(x: 3, y: -3)
+                    }
                 }
-            }
-            if let latest = group.conversation.last {
-                Text(latest.text).lineLimit(1).font(.body).foregroundStyle(.secondary)
-            } else {
-                Text(boardString("打开历史对话")).font(.subheadline).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(group.source.label).font(.body.weight(.semibold)).lineLimit(1)
+                    Spacer(minLength: 4)
+                    if let latest = group.conversation.last {
+                        Text(Self.compactRowTime(latest.date)).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                if let latest = group.conversation.last {
+                    Text(latest.text).lineLimit(1).font(.body).foregroundStyle(.secondary)
+                } else {
+                    Text(boardString("打开历史对话")).font(.subheadline).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(.vertical, 2)
-        .padding(.leading, 14)
-        .overlay(alignment: .topLeading) {
-            if group.unread { Circle().fill(Color.red).frame(width: 8, height: 8).padding(.top, 5) }
-        }
         .accessibilityValue(group.unread ? boardString("未读") : "")
     }
 
@@ -5239,8 +5325,16 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         }
 
         private func bubble(_ message: ConversationMessage) -> some View {
-            HStack(alignment: .top, spacing: 0) {
-                if message.outgoing { Spacer(minLength: 38) }
+            let avOrigin = classroom?.source.serverOrigin
+            let roomAvTarget = classroom?.source.roomId.map(AvatarCache.roomTarget) ?? ""
+            let selfAvTarget = AvatarCache.userTarget(board.signedInUser)
+            return HStack(alignment: .top, spacing: 8) {
+                if message.outgoing {
+                    Spacer(minLength: 28)
+                } else {
+                    AvatarView(origin: avOrigin, target: roomAvTarget, size: 34)
+                        .padding(.top, 14)
+                }
                 VStack(alignment: message.outgoing ? .trailing : .leading, spacing: 2) {
                     let isGroup: Bool = {
                         if case .received(let entry) = message { return entry.broadcast }
@@ -5316,7 +5410,12 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                             .font(.caption2).foregroundStyle(.secondary)
                     }
                 }
-                if !message.outgoing { Spacer(minLength: 38) }
+                if message.outgoing {
+                    AvatarView(origin: avOrigin, target: selfAvTarget, size: 34)
+                        .padding(.top, 14)
+                } else {
+                    Spacer(minLength: 28)
+                }
             }.id(message.id)
         }
     }
@@ -5330,6 +5429,12 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             let version = historyVersion
             var groups: [ClassroomInbox] = []
             let session = room.token
+            if let avOrigin = room.serverOrigin, !session.isEmpty {
+                Task { await AvatarCache.shared.sync(board: board, origin: avOrigin, token: session) }
+            }
+            if board.signedInUser.isEmpty {
+                Task { await board.refreshAccountInfo() }
+            }
             if let peers = try? await board.dmPeers(for: room), session == room.token {
                 dmPeers = peers
             }
@@ -5919,8 +6024,13 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     }
 
     @ViewBuilder private func dmRow(_ msg: TeacherDMMessage) -> some View {
-        HStack(alignment: .bottom, spacing: 0) {
-            if msg.outgoing { Spacer(minLength: 38) }
+        HStack(alignment: .top, spacing: 8) {
+            if msg.outgoing {
+                Spacer(minLength: 28)
+            } else {
+                AvatarView(origin: room.serverOrigin, target: AvatarCache.userTarget(peerID), size: 34)
+                    .padding(.top, 14)
+            }
             VStack(alignment: msg.outgoing ? .trailing : .leading, spacing: 3) {
                 Text(msg.date.formatted(date: .omitted, time: .shortened)).font(.caption2).foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 5) {
@@ -5984,7 +6094,12 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     Text(msg.readAt > 0 ? boardString("已读") : boardString("已发送")).font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            if !msg.outgoing { Spacer(minLength: 38) }
+            if msg.outgoing {
+                AvatarView(origin: room.serverOrigin, target: AvatarCache.userTarget(board.signedInUser), size: 34)
+                    .padding(.top, 14)
+            } else {
+                Spacer(minLength: 28)
+            }
         }.id(msg.id)
     }
 
@@ -7177,6 +7292,9 @@ struct BoardStatusEvent: Identifiable, Hashable {
                             Text(accountSummary).foregroundStyle(.secondary).lineLimit(1)
                         }
                     }
+                }
+                if board.hasSchoolSession, let origin = board.schoolOrigin, !board.schoolToken.isEmpty {
+                    AvatarSettingsSection(board: board, origin: origin, token: board.schoolToken)
                 }
                 Section {
                     NavigationLink {
@@ -9087,6 +9205,448 @@ private extension View {
                     case .file: ShortcutNavigation.shared.destination = .sharedFile(staged.url)
                     }
                 }
+        }
+    }
+}
+
+// MARK: - 聊天头像本地缓存、圆角显示、正方形裁剪器与设置项
+
+/// 头像本地持久化缓存：按服务器 origin 分目录存入 Caches/ClassBoardAvatars/<originHash>/，
+/// 通过 index.json 记录 target -> 服务端哈希，仅在哈希变化或本地缺失时拉取，避免重复下载。
+@MainActor final class AvatarCache: ObservableObject {
+    static let shared = AvatarCache()
+    @Published private(set) var version: Int = 0
+
+    private let mem = NSCache<NSString, UIImage>()
+    private var indexes: [String: [String: String]] = [:]
+    private var syncingOrigins: Set<String> = []
+
+    private init() {
+        mem.countLimit = 128
+    }
+
+    static func userTarget(_ uid: String) -> String {
+        let s = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "" : "u:\(s)"
+    }
+
+    static func roomTarget(_ roomId: String) -> String {
+        let s = roomId.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.isEmpty ? "" : "r:\(s)"
+    }
+
+    private func originKey(_ origin: URL) -> String {
+        let s = origin.absoluteString.lowercased()
+        let digest = SHA256.hash(data: Data(s.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func originDir(_ origin: URL) -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("ClassBoardAvatars", isDirectory: true)
+            .appendingPathComponent(originKey(origin), isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func safeFileName(_ target: String, hash: String) -> String {
+        let safe = target.replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+        return "\(safe)_\(hash).img"
+    }
+
+    private func loadIndex(_ origin: URL) -> [String: String] {
+        let key = originKey(origin)
+        if let cached = indexes[key] { return cached }
+        let file = originDir(origin).appendingPathComponent("index.json")
+        if let data = try? Data(contentsOf: file),
+           let dict = try? JSONDecoder().decode([String: String].self, from: data) {
+            indexes[key] = dict
+            return dict
+        }
+        indexes[key] = [:]
+        return [:]
+    }
+
+    private func saveIndex(_ origin: URL, _ dict: [String: String]) {
+        let key = originKey(origin)
+        indexes[key] = dict
+        let file = originDir(origin).appendingPathComponent("index.json")
+        if let data = try? JSONEncoder().encode(dict) {
+            try? data.write(to: file, options: .atomic)
+        }
+    }
+
+    func image(origin: URL?, target: String) -> UIImage? {
+        guard let origin, !target.isEmpty else { return nil }
+        let idx = loadIndex(origin)
+        guard let hash = idx[target], !hash.isEmpty else { return nil }
+        let memKey = "\(originKey(origin))|\(target)|\(hash)" as NSString
+        if let hit = mem.object(forKey: memKey) { return hit }
+        let file = originDir(origin).appendingPathComponent(safeFileName(target, hash: hash))
+        guard let data = try? Data(contentsOf: file), let img = UIImage(data: data) else { return nil }
+        mem.setObject(img, forKey: memKey)
+        return img
+    }
+
+    func putLocal(origin: URL, target: String, hash: String, data: Data?) {
+        guard !target.isEmpty else { return }
+        var idx = loadIndex(origin)
+        let dir = originDir(origin)
+        if let oldHash = idx[target], !oldHash.isEmpty, oldHash != hash {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(safeFileName(target, hash: oldHash)))
+        }
+        if hash.isEmpty || data == nil || data!.isEmpty {
+            idx.removeValue(forKey: target)
+        } else if let data, let img = UIImage(data: data) {
+            let file = dir.appendingPathComponent(safeFileName(target, hash: hash))
+            try? data.write(to: file, options: .atomic)
+            idx[target] = hash
+            let memKey = "\(originKey(origin))|\(target)|\(hash)" as NSString
+            mem.setObject(img, forKey: memKey)
+        }
+        saveIndex(origin, idx)
+        version &+= 1
+    }
+
+    /// 增量同步头像：仅下载哈希变更或本地磁盘缺失的头像，已缓存头像直接复用本地文件。
+    func sync(board: BoardControl, origin: URL, token: String) async {
+        let key = originKey(origin)
+        guard !syncingOrigins.contains(key) else { return }
+        syncingOrigins.insert(key)
+        defer { syncingOrigins.remove(key) }
+        guard let remote = try? await board.avatarHashes(origin: origin, token: token) else { return }
+        var idx = loadIndex(origin)
+        let dir = originDir(origin)
+        var changed = false
+
+        // 清理服务端已清除的本地头像
+        for (target, oldHash) in idx where remote[target] == nil {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(safeFileName(target, hash: oldHash)))
+            idx.removeValue(forKey: target)
+            changed = true
+        }
+
+        // 仅拉取新增或哈希变更的头像
+        for (target, newHash) in remote {
+            let file = dir.appendingPathComponent(safeFileName(target, hash: newHash))
+            if idx[target] == newHash && FileManager.default.fileExists(atPath: file.path) {
+                continue
+            }
+            if let oldHash = idx[target], oldHash != newHash {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(safeFileName(target, hash: oldHash)))
+            }
+            if let data = try? await board.avatarGet(origin: origin, token: token, target: target),
+               !data.isEmpty, let img = UIImage(data: data) {
+                try? data.write(to: file, options: .atomic)
+                idx[target] = newHash
+                let memKey = "\(key)|\(target)|\(newHash)" as NSString
+                mem.setObject(img, forKey: memKey)
+                changed = true
+            }
+        }
+
+        if changed {
+            saveIndex(origin, idx)
+            version &+= 1
+        }
+    }
+}
+
+/// 统一聊天头像视图：微圆角正方形（约 22% 圆角），未设置时默认显示 👽。
+@MainActor private struct AvatarView: View {
+    @ObservedObject private var cache = AvatarCache.shared
+    @Environment(\.colorScheme) private var scheme
+    let origin: URL?
+    let target: String
+    let size: CGFloat
+
+    var body: some View {
+        let _ = cache.version
+        let radius = max(5, size * 0.22)
+        Group {
+            if let img = cache.image(origin: origin, target: target) {
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                        .fill(scheme == .dark ? Color(white: 0.22) : Color(red: 234/255, green: 242/255, blue: 250/255))
+                    Text("👽")
+                        .font(.system(size: size * 0.58))
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .stroke(Color.primary.opacity(scheme == .dark ? 0.14 : 0.08), lineWidth: 0.75)
+        )
+    }
+}
+
+private struct AvatarCropPayload: Identifiable {
+    let id = UUID()
+    let target: String
+    let title: String
+    let image: UIImage
+}
+
+/// 正方形头像裁剪界面：支持拖动平移、双指捏合与滑块缩放，导出 256×256 JPEG（<=240KB）。
+@MainActor private struct SquareAvatarCropSheet: View {
+    let payload: AvatarCropPayload
+    let onCancel: () -> Void
+    let onConfirm: (Data) -> Void
+
+    @State private var scale: CGFloat = 1.0
+    @State private var lastScale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var lastOffset: CGSize = .zero
+
+    private let cropSide: CGFloat = 280
+
+    private func baseDrawSize(for img: UIImage) -> CGSize {
+        let w = max(1, img.size.width)
+        let h = max(1, img.size.height)
+        let ratio = max(cropSide / w, cropSide / h)
+        return CGSize(width: w * ratio, height: h * ratio)
+    }
+
+    private func clampOffset(_ raw: CGSize, currentScale: CGFloat) -> CGSize {
+        let base = baseDrawSize(for: payload.image)
+        let maxX = max(0, (base.width * currentScale - cropSide) / 2)
+        let maxY = max(0, (base.height * currentScale - cropSide) / 2)
+        return CGSize(
+            width: min(maxX, max(-maxX, raw.width)),
+            height: min(maxY, max(-maxY, raw.height))
+        )
+    }
+
+    private func renderCroppedJPEG() -> Data? {
+        let outSide: CGFloat = 256
+        let base = baseDrawSize(for: payload.image)
+        let factor = outSide / cropSide
+        let drawW = base.width * scale * factor
+        let drawH = base.height * scale * factor
+        let clamped = clampOffset(offset, currentScale: scale)
+        let originX = (outSide - drawW) / 2 + clamped.width * factor
+        let originY = (outSide - drawH) / 2 + clamped.height * factor
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: outSide, height: outSide), format: format)
+        let rendered = renderer.image { _ in
+            UIColor.white.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: outSide, height: outSide))
+            payload.image.draw(in: CGRect(x: originX, y: originY, width: drawW, height: drawH))
+        }
+        for quality in [CGFloat(0.86), 0.72, 0.56] {
+            if let data = rendered.jpegData(compressionQuality: quality), data.count <= 245_000 {
+                return data
+            }
+        }
+        return rendered.jpegData(compressionQuality: 0.45)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 18) {
+                Text(boardString("拖动或缩放图片，裁剪为正方形头像"))
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .padding(.top, 8)
+                let base = baseDrawSize(for: payload.image)
+                let corner = cropSide * 0.22
+                ZStack {
+                    Color.black.opacity(0.92)
+                    Image(uiImage: payload.image)
+                        .resizable()
+                        .frame(width: base.width * scale, height: base.height * scale)
+                        .offset(offset)
+                        .gesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    let next = CGSize(
+                                        width: lastOffset.width + value.translation.width,
+                                        height: lastOffset.height + value.translation.height
+                                    )
+                                    offset = clampOffset(next, currentScale: scale)
+                                }
+                                .onEnded { _ in
+                                    lastOffset = offset
+                                }
+                        )
+                        .simultaneousGesture(
+                            MagnificationGesture()
+                                .onChanged { value in
+                                    let next = min(4.0, max(1.0, lastScale * value))
+                                    scale = next
+                                    offset = clampOffset(offset, currentScale: next)
+                                }
+                                .onEnded { _ in
+                                    lastScale = scale
+                                    lastOffset = offset
+                                }
+                        )
+                }
+                .frame(width: cropSide, height: cropSide)
+                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: corner, style: .continuous)
+                        .stroke(Color.accentColor, lineWidth: 2)
+                )
+
+                HStack(spacing: 12) {
+                    Image(systemName: "minus.magnifyingglass").foregroundStyle(.secondary)
+                    Slider(value: Binding(
+                        get: { Double(scale) },
+                        set: { val in
+                            let s = CGFloat(val)
+                            scale = s
+                            lastScale = s
+                            offset = clampOffset(offset, currentScale: s)
+                            lastOffset = offset
+                        }
+                    ), in: 1.0...4.0)
+                    Image(systemName: "plus.magnifyingglass").foregroundStyle(.secondary)
+                }
+                .padding(.horizontal, 28)
+
+                Spacer()
+            }
+            .navigationTitle(payload.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(boardString("取消")) { onCancel() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(boardString("使用头像")) {
+                        if let data = renderCroppedJPEG() { onConfirm(data) }
+                    }.fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
+
+/// 设置页「头像设置」分区：支持设置/恢复教师本人头像及当前选中班级的头像。
+@MainActor private struct AvatarSettingsSection: View {
+    @ObservedObject var board: BoardControl
+    let origin: URL
+    let token: String
+
+    @State private var pickedSelf: PhotosPickerItem?
+    @State private var pickedRoom: PhotosPickerItem?
+    @State private var cropPayload: AvatarCropPayload?
+    @State private var busy = false
+    @State private var status = ""
+
+    private var selfTarget: String { AvatarCache.userTarget(board.signedInUser) }
+    private var currentRoom: Connection? {
+        guard let c = board.connection, c.roomId != nil else { return nil }
+        return c
+    }
+
+    private func loadPicked(_ item: PhotosPickerItem, target: String, title: String) {
+        Task {
+            guard let raw = try? await item.loadTransferable(type: Data.self),
+                  let img = UIImage(data: raw) else {
+                status = boardString("无法读取所选图片。")
+                return
+            }
+            cropPayload = AvatarCropPayload(target: target, title: title, image: img)
+        }
+    }
+
+    private func upload(target: String, data: Data) {
+        busy = true
+        status = data.isEmpty ? boardString("正在恢复默认头像…") : boardString("正在上传头像…")
+        Task {
+            defer { busy = false }
+            do {
+                let apiTarget = target.hasPrefix("r:") ? target : "me"
+                let hash = try await board.avatarSet(origin: origin, token: token, target: apiTarget, data: data)
+                let cacheTarget = target.hasPrefix("r:") ? target : selfTarget
+                if !cacheTarget.isEmpty {
+                    AvatarCache.shared.putLocal(origin: origin, target: cacheTarget, hash: data.isEmpty ? "" : hash, data: data.isEmpty ? nil : data)
+                }
+                status = data.isEmpty ? boardString("已恢复默认头像 👽") : boardString("头像已更新。")
+            } catch {
+                status = error.localizedDescription
+            }
+        }
+    }
+
+    var body: some View {
+        Section {
+            HStack(spacing: 12) {
+                AvatarView(origin: origin, target: selfTarget, size: 46)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(boardString("我的头像")).font(.body.weight(.semibold))
+                    Text(boardString("未设置时默认显示 👽")).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 4)
+                PhotosPicker(selection: $pickedSelf, matching: .images) {
+                    Text(boardString("更换")).font(.subheadline.weight(.medium))
+                }.buttonStyle(.bordered).disabled(busy || selfTarget.isEmpty)
+                Button(boardString("恢复")) {
+                    upload(target: selfTarget, data: Data())
+                }.buttonStyle(.bordered).font(.subheadline).disabled(busy || selfTarget.isEmpty)
+            }
+            .padding(.vertical, 2)
+
+            if let room = currentRoom, let rid = room.roomId {
+                let rTarget = AvatarCache.roomTarget(rid)
+                HStack(spacing: 12) {
+                    AvatarView(origin: origin, target: rTarget, size: 46)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(boardString("班级头像")).font(.body.weight(.semibold))
+                        Text(room.label).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 4)
+                    PhotosPicker(selection: $pickedRoom, matching: .images) {
+                        Text(boardString("更换")).font(.subheadline.weight(.medium))
+                    }.buttonStyle(.bordered).disabled(busy)
+                    Button(boardString("恢复")) {
+                        upload(target: rTarget, data: Data())
+                    }.buttonStyle(.bordered).font(.subheadline).disabled(busy)
+                }
+                .padding(.vertical, 2)
+            }
+
+            if !status.isEmpty {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+        } header: {
+            Text(boardString("头像设置"))
+        }
+        .task {
+            await AvatarCache.shared.sync(board: board, origin: origin, token: token)
+        }
+        .onChange(of: pickedSelf) { item in
+            guard let item else { return }
+            pickedSelf = nil
+            loadPicked(item, target: selfTarget, title: boardString("裁剪我的头像"))
+        }
+        .onChange(of: pickedRoom) { item in
+            guard let item, let rid = currentRoom?.roomId else { return }
+            pickedRoom = nil
+            loadPicked(item, target: AvatarCache.roomTarget(rid), title: boardString("裁剪班级头像"))
+        }
+        .sheet(item: $cropPayload) { payload in
+            SquareAvatarCropSheet(
+                payload: payload,
+                onCancel: { cropPayload = nil },
+                onConfirm: { data in
+                    let target = payload.target
+                    cropPayload = nil
+                    upload(target: target, data: data)
+                }
+            )
         }
     }
 }
