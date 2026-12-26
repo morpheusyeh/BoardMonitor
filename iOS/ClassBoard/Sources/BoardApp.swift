@@ -4115,7 +4115,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         Section {
                             InboxClassControls(board: board, room: room)
                                 .id(room.inboxKey)
-                                .listRowInsets(EdgeInsets(top: 3, leading: 14, bottom: 3, trailing: 14))
+                                .listRowInsets(EdgeInsets(top: 4, leading: 12, bottom: 4, trailing: 12))
                         }
                         // 教师对话排在班级对话上面，放在同一列表中，各自支持点击展开/收缩并持久化状态。
                         Section {
@@ -4130,26 +4130,30 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
+                            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 6, trailing: 12))
                             if dmExpanded {
                                 if dmPeers.isEmpty && !loading {
-                                    Text(boardString("暂无好友，点击右侧「加好友」添加教师")).font(.subheadline).foregroundStyle(.secondary).padding(.leading, 15)
+                                    Text(boardString("暂无好友，点击右侧「加好友」添加教师")).font(.subheadline).foregroundStyle(.secondary)
+                                        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
                                 } else {
                                     ForEach(dmPeers) { peer in
                                         NavigationLink(value: InboxRoute.dm(peer.id, peer.name)) { dmPeerRow(peer) }
-                                            .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                                            .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
                                     }
                                 }
                             }
                             sectionToggleRow(title: boardString("班级对话"), expanded: $roomsExpanded, unread: hasUnreadRooms)
+                                .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 6, trailing: 12))
                             if roomsExpanded {
-                                if loading { ProgressView(boardString("正在读取")) }
-                                if !error.isEmpty { Label(error, systemImage: "exclamationmark.circle") }
+                                if loading { ProgressView(boardString("正在读取")).listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)) }
+                                if !error.isEmpty { Label(error, systemImage: "exclamationmark.circle").listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12)) }
                                 else if !loading && classrooms.isEmpty {
                                     Text(boardString("暂无授权班级")).foregroundStyle(.secondary)
+                                        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
                                 }
                                 ForEach(Self.sortClassrooms(classrooms)) { group in
                                     NavigationLink(value: InboxRoute.room(group.id)) { classroomRow(group) }
-                                        .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+                                        .listRowInsets(EdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12))
                                 }
                             }
                         }
@@ -4157,9 +4161,12 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                             DisclosureGroup(boardString("白板状态通知"), isExpanded: $boardStatusExpanded) {
                                 BoardStatusNotifyFields(board: board, room: room, refreshTrigger: statusRefreshTick)
                             }
+                            .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
                         }
                     }
-                    .boardForm()
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .background(BoardPalette.background)
                     .boardBar()
                     // 对话页保留系统返回手势，只在列表根页关闭收件箱。
                     .boardSwipeBack { if inboxPath.isEmpty { closeInbox() } }
@@ -4277,8 +4284,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
 
     private func dmPeerRow(_ peer: TeacherDMPeer) -> some View {
         let isUnread = peer.unread(origin: room.serverOrigin, token: room.token)
-        return HStack(spacing: 11) {
-            AvatarView(origin: room.serverOrigin, target: AvatarCache.userTarget(peer.id), size: 42)
+        return HStack(spacing: 12) {
+            AvatarView(origin: room.serverOrigin, target: AvatarCache.userTarget(peer.id), size: 46)
                 .overlay(alignment: .topTrailing) {
                     if isUnread {
                         Circle().fill(Color.red).frame(width: 9, height: 9)
@@ -4286,7 +4293,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                             .offset(x: 3, y: -3)
                     }
                 }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(peer.name).font(.body.weight(.semibold)).lineLimit(1)
                     Spacer(minLength: 4)
@@ -4306,8 +4313,8 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     }
 
     private func classroomRow(_ group: ClassroomInbox) -> some View {
-        HStack(spacing: 11) {
-            AvatarView(origin: group.source.serverOrigin, target: group.source.roomId.map(AvatarCache.roomTarget) ?? "", size: 42)
+        HStack(spacing: 12) {
+            AvatarView(origin: group.source.serverOrigin, target: group.source.roomId.map(AvatarCache.roomTarget) ?? "", size: 46)
                 .overlay(alignment: .topTrailing) {
                     if group.unread {
                         Circle().fill(Color.red).frame(width: 9, height: 9)
@@ -4315,7 +4322,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                             .offset(x: 3, y: -3)
                     }
                 }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(group.source.label).font(.body.weight(.semibold)).lineLimit(1)
                     Spacer(minLength: 4)
@@ -4330,7 +4337,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                 }
             }
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
         .accessibilityValue(group.unread ? boardString("未读") : "")
     }
 
