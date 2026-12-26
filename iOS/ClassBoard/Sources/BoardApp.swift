@@ -4160,7 +4160,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         List { inboxListSections }
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .background(BoardPalette.background)
+            .background { BoardBackdrop() }
             .boardBar()
             // 对话页保留系统返回手势，只在列表根页关闭收件箱。
             .boardSwipeBack { if inboxPath.isEmpty { closeInbox() } }
