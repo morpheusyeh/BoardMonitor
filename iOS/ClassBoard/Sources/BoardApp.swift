@@ -4075,28 +4075,48 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
         .buttonStyle(.plain)
     }
 
+    // 分开推断两个导航栈、路由和弹窗，避免 Release 构建对整棵 SwiftUI 视图进行一次类型求解。
+    // 共享的刷新任务只挂在外层，切换会话不能重复启动轮询。
     var body: some View {
-        Group {
-            if directOnly {
-                NavigationStack {
-                    Group {
-                        // 授权确认后再创建会话，确保首次出现时就有草稿和轮询所需的来源。
-                        if loading {
-                            ProgressView(boardString("正在读取"))
-                        } else if !error.isEmpty {
-                            Button(error) { Task { await refresh() } }
-                        } else if let dm = initialDM {
-                            TeacherDMConversationView(board: board, room: room, peerID: dm.id, peerName: dm.name) {
-                                dmSeenRevision += 1
-                            }
-                        } else if classrooms.contains(where: { $0.id == initialRoom.base }) {
-                            ConversationView(board: board, id: initialRoom.base, classrooms: $classrooms, historyVersion: $historyVersion, refresh: refresh,
-                                             openImage: { imageEntry = $0 },
-                                             remove: { deletingEntry = $0 })
-                        } else {
-                            Text(boardString("无法读取消息，请检查学校服务器和教室权限。"))
-                        }
-                    }
+        inboxWithSheets
+            .alert(boardString("删除这条消息？"), isPresented: deletePresented, presenting: deletingEntry) { entry in
+                Button(boardString("删除"), role: .destructive) { Task { await delete(entry) } }
+                Button(boardString("取消"), role: .cancel) {}
+            } message: { _ in Text(boardString("消息将从当前学校账号的收件箱移除。")) }
+    }
+
+    private var deletePresented: Binding<Bool> {
+        Binding(get: { deletingEntry != nil }, set: { if !$0 { deletingEntry = nil } })
+    }
+
+    private var inboxWithSheets: some View {
+        inboxNavigation
+            .task {
+                // 先取本次授权快照，避免显示已撤权教室。
+                InboxLocalCache.io.async { InboxLocalCache.trim() }
+                await refresh()
+                await pollClassList()
+            }
+            .sheet(isPresented: $showFriendsSheet) {
+                TeacherFriendsSheet(board: board, room: room, onChanged: reloadPeers)
+            }
+            .sheet(item: $imageEntry) { entry in
+                InboxGallery(board: board, entry: entry, photos: photos(for: entry))
+            }
+    }
+
+    private func photos(for entry: InboxEntry) -> [InboxEntry] {
+        classrooms.first(where: { $0.id == entry.source.base })?.photos ?? []
+    }
+
+    private func reloadPeers() {
+        Task { if let list = try? await board.dmPeers(for: room) { dmPeers = list } }
+    }
+
+    @ViewBuilder private var inboxNavigation: some View {
+        if directOnly {
+            NavigationStack {
+                directConversation
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) {
                             Button { closeInbox() } label: {
@@ -4108,57 +4128,59 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                         }
                     }
                     .boardSwipeBack { closeInbox() }
-                }
-            } else {
-                NavigationStack(path: $inboxPath) {
-                    List {
-                        inboxListSections
-                    }
-                    .listStyle(.plain)
-                    .scrollContentBackground(.hidden)
-                    .background(BoardPalette.background)
-                    .boardBar()
-                    // 对话页保留系统返回手势，只在列表根页关闭收件箱。
-                    .boardSwipeBack { if inboxPath.isEmpty { closeInbox() } }
-                    .navigationTitle(boardString("消息中心"))
-                    .navigationBarTitleDisplayMode(.inline)
-                    .navigationDestination(for: InboxRoute.self) { route in
-                        switch route {
-                        case .room(let id):
-                            ConversationView(board: board, id: id, classrooms: $classrooms, historyVersion: $historyVersion, refresh: refresh,
-                                             openImage: { imageEntry = $0 },
-                                             remove: { deletingEntry = $0 })
-                        case .dm(let peerID, let peerName):
-                            TeacherDMConversationView(board: board, room: room, peerID: peerID, peerName: peerName) {
-                                dmSeenRevision += 1
-                                Task { if let list = try? await board.dmPeers(for: room) { dmPeers = list } }
-                            }
-                        }
-                    }
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button(boardString("完成")) { closeInbox() } } }
-                    .refreshable { await refresh() }
-                }
+            }
+        } else {
+            NavigationStack(path: $inboxPath) { inboxRootList }
+        }
+    }
+
+    @ViewBuilder private var directConversation: some View {
+        // 授权确认后再创建会话，确保首次出现时就有草稿和轮询所需的来源。
+        if loading {
+            ProgressView(boardString("正在读取"))
+        } else if !error.isEmpty {
+            Button(error) { Task { await refresh() } }
+        } else if let dm = initialDM {
+            TeacherDMConversationView(board: board, room: room, peerID: dm.id, peerName: dm.name) {
+                dmSeenRevision += 1
+            }
+        } else if classrooms.contains(where: { $0.id == initialRoom.base }) {
+            classroomConversation(initialRoom.base)
+        } else {
+            Text(boardString("无法读取消息，请检查学校服务器和教室权限。"))
+        }
+    }
+
+    private func classroomConversation(_ id: URL) -> some View {
+        ConversationView(board: board, id: id, classrooms: $classrooms, historyVersion: $historyVersion,
+                         refresh: refresh, openImage: { imageEntry = $0 }, remove: { deletingEntry = $0 })
+    }
+
+    private var inboxRootList: some View {
+        List { inboxListSections }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .background(BoardPalette.background)
+            .boardBar()
+            // 对话页保留系统返回手势，只在列表根页关闭收件箱。
+            .boardSwipeBack { if inboxPath.isEmpty { closeInbox() } }
+            .navigationTitle(boardString("消息中心"))
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: InboxRoute.self) { route in destination(for: route) }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(boardString("完成")) { closeInbox() } } }
+            .refreshable { await refresh() }
+    }
+
+    @ViewBuilder private func destination(for route: InboxRoute) -> some View {
+        switch route {
+        case .room(let id):
+            classroomConversation(id)
+        case .dm(let peerID, let peerName):
+            TeacherDMConversationView(board: board, room: room, peerID: peerID, peerName: peerName) {
+                dmSeenRevision += 1
+                reloadPeers()
             }
         }
-        // 先拿到本次授权快照，再按摘要复用首屏，避免显示已撤权教室。
-        .task {
-            InboxLocalCache.io.async { InboxLocalCache.trim() }
-            await refresh()
-            await pollClassList()
-        }
-        .sheet(isPresented: $showFriendsSheet) {
-            TeacherFriendsSheet(board: board, room: room) {
-                Task { if let list = try? await board.dmPeers(for: room) { dmPeers = list } }
-            }
-        }
-        .sheet(item: $imageEntry) { entry in InboxGallery(board: board, entry: entry, photos: classrooms.first { $0.id == entry.source.base }?.photos ?? []) }
-        .alert(boardString("删除这条消息？"), isPresented: Binding(
-            get: { deletingEntry != nil },
-            set: { if !$0 { deletingEntry = nil } }
-        ), presenting: deletingEntry) { entry in
-            Button(boardString("删除"), role: .destructive) { Task { await delete(entry) } }
-            Button(boardString("取消"), role: .cancel) {}
-        } message: { _ in Text(boardString("消息将从当前学校账号的收件箱移除。")) }
     }
 
     @ViewBuilder private var inboxListSections: some View {
