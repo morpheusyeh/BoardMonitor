@@ -688,6 +688,7 @@ private actor PreviewVideo {
         guard StoredBoard.save(remaining, removed: removed, aliases: aliases) else {
             throw BoardError(boardString("无法保存到本机，请重试。"))
         }
+        if let first = signedOut.first { InboxLocalCache.clear(for: first) }
         for item in signedOut {
             localProbes.removeValue(forKey: item.base)?.cancel()
             localRoutes[item.base] = nil
@@ -1843,9 +1844,9 @@ private actor PreviewVideo {
 @MainActor private struct ClassroomAppGuard: View {
     @ObservedObject var board: BoardControl
     let room: Connection
-    // 目录顺序与协议编号分开，含希沃相关软件（12）与十个自定义槽位（7-10、13-18），停用 4 至 6。
-    private let appIds = [0,1,2,3,11,12,7,8,9,10,13,14,15,16,17,18]
-    private let apps = ["Chrome","Edge","QQ","微信","抖音","希沃相关软件","自定义 1","自定义 2","自定义 3","自定义 4","自定义 5","自定义 6","自定义 7","自定义 8","自定义 9","自定义 10"]
+    // 目录顺序与协议编号分开，含希沃白板与视频展台（19、20）与十个自定义槽位（7-10、13-18），停用 4 至 6。
+    private let appIds = [0,1,2,3,11,19,20,7,8,9,10,13,14,15,16,17,18]
+    private let apps = ["Chrome","Edge","QQ","微信","抖音","希沃白板","希沃视频展台","自定义 1","自定义 2","自定义 3","自定义 4","自定义 5","自定义 6","自定义 7","自定义 8","自定义 9","自定义 10"]
     private let actions = ["查询状态","加入限制","限制 10 分钟","限制 30 分钟","限制 45 分钟","限制 90 分钟","放行 5 分钟","放行 10 分钟","放行 30 分钟","解除限制","仅关闭一次","目录内仅允许此应用 45 分钟","解除全部应用限制"]
     private let codes = ["?","add","10","30","45","90","+5","+10","+30","0","now","!45","all"]
     @State private var slot = 0
@@ -3492,12 +3493,13 @@ private struct TeacherDMPeer: Identifiable, Hashable {
     let latestPreview: String
     let stamp: String
 
-    static func cursorKey(origin: URL?, peerID: String) -> String {
-        "dm.\(origin?.absoluteString ?? "")|\(peerID)"
+    static func cursorKey(origin: URL?, token: String, peerID: String) -> String {
+        let scope = (origin?.absoluteString ?? "") + "|" + token
+        return "dm." + SHA256.hash(data: Data(scope.utf8)).map { String(format: "%02x", $0) }.joined() + "|" + peerID
     }
 
-    func unread(origin: URL?) -> Bool {
-        let seen = UserDefaults.standard.string(forKey: Self.cursorKey(origin: origin, peerID: id) + ".seen").flatMap { Int64($0) } ?? 0
+    func unread(origin: URL?, token: String) -> Bool {
+        let seen = UserDefaults.standard.string(forKey: Self.cursorKey(origin: origin, token: token, peerID: id) + ".seen").flatMap { Int64($0) } ?? 0
         return latestInSeq > seen
     }
 }
@@ -3955,7 +3957,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
 
     private var hasUnreadDM: Bool {
         _ = dmSeenRevision
-        return dmPeers.contains { $0.unread(origin: room.serverOrigin) }
+        return dmPeers.contains { $0.unread(origin: room.serverOrigin, token: room.token) }
     }
     private var hasUnreadRooms: Bool {
         classrooms.contains { $0.unread }
@@ -4004,14 +4006,21 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             if directOnly {
                 NavigationStack {
                     Group {
-                        if let dm = initialDM {
+                        // 授权确认后再创建会话，确保首次出现时就有草稿和轮询所需的来源。
+                        if loading {
+                            ProgressView(boardString("正在读取"))
+                        } else if !error.isEmpty {
+                            Button(error) { Task { await refresh() } }
+                        } else if let dm = initialDM {
                             TeacherDMConversationView(board: board, room: room, peerID: dm.id, peerName: dm.name) {
                                 dmSeenRevision += 1
                             }
-                        } else {
+                        } else if classrooms.contains(where: { $0.id == initialRoom.base }) {
                             ConversationView(board: board, id: initialRoom.base, classrooms: $classrooms, historyVersion: $historyVersion, refresh: refresh,
                                              openImage: { imageEntry = $0 },
                                              remove: { deletingEntry = $0 })
+                        } else {
+                            Text(boardString("无法读取消息，请检查学校服务器和教室权限。"))
                         }
                     }
                     .toolbar {
@@ -4100,18 +4109,10 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                 }
             }
         }
-        // 在导航栈上监听授权变化，优先从本机缓存秒开列表与记录，再静默同步增量。
+        // 先拿到本次授权快照，再按摘要复用首屏，避免显示已撤权教室。
         .task {
-            if classrooms.isEmpty && dmPeers.isEmpty {
-                let cached = InboxLocalCache.load(for: room)
-                if !cached.classrooms.isEmpty { classrooms = cached.classrooms; loading = false }
-                if !cached.dmPeers.isEmpty { dmPeers = cached.dmPeers; loading = false }
-            }
-            if directOnly && initialDM == nil && !classrooms.contains(where: { $0.id == initialRoom.base }) {
-                classrooms.append(ClassroomInbox(source: initialRoom, entries: nil, replies: nil, awaitingHistory: true))
-            }
             await refresh()
-            if !directOnly { await pollClassList() }
+            await pollClassList()
         }
         .sheet(isPresented: $showFriendsSheet) {
             TeacherFriendsSheet(board: board, room: room) {
@@ -4152,16 +4153,20 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                 guard !Task.isCancelled, !refreshing, room.token == session else { continue }
                 if error == boardString("无法读取消息，请检查学校服务器和教室权限。") { error = "" }
                 let ids = Set(snapshot.map { $0.source.base })
+                let before = classrooms.map { ($0.id, $0.stamp) }
+                let peerStamps = dmPeers.map { ($0.id, $0.stamp) }
                 if let peers = try? await board.dmPeers(for: room), !Task.isCancelled, room.token == session {
                     dmPeers = peers
                 }
                 // 先处理撤权，再刷新变动的班级，打开中的对话自行维护分页。
+                if directOnly && initialDM == nil && !ids.contains(initialRoom.base) { closeInbox(); return }
                 if case .room(let open) = inboxPath.last, !ids.contains(open) { inboxPath.removeAll() }
                 if let imageEntry, !ids.contains(imageEntry.source.base) { self.imageEntry = nil }
                 classrooms.removeAll { !ids.contains($0.id) }
                 for item in snapshot {
                     let source = item.source
                     guard !Task.isCancelled, !refreshing, room.token == session else { break }
+                    if directOnly { continue }
                     if case .room(let open) = inboxPath.last, open == source.base { continue }
                     if let old = classrooms.first(where: { $0.id == source.base }),
                        old.stamp == item.stamp && old.source.label == source.label { continue }
@@ -4176,7 +4181,11 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                     else { classrooms.append(group) }
                     error = ""
                 }
-                InboxLocalCache.save(for: room, classrooms: classrooms, dmPeers: dmPeers)
+                guard !Task.isCancelled, !refreshing, room.token == session else { continue }
+                if !before.elementsEqual(classrooms.map { ($0.id, $0.stamp) }, by: ==)
+                    || !peerStamps.elementsEqual(dmPeers.map { ($0.id, $0.stamp) }, by: ==) {
+                    InboxLocalCache.save(for: room, classrooms: classrooms, dmPeers: dmPeers)
+                }
             } catch is CancellationError { return }
             catch { continue }
         }
@@ -4192,7 +4201,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     }
 
     private func dmPeerRow(_ peer: TeacherDMPeer) -> some View {
-        let isUnread = peer.unread(origin: room.serverOrigin)
+        let isUnread = peer.unread(origin: room.serverOrigin, token: room.token)
         return VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(peer.name).font(.body.weight(.semibold)).lineLimit(1)
@@ -4539,9 +4548,6 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                                                 duration: duration, fileURL: fileURL, fileSize: fileSize,
                                                 caption: captionText, flags: flags) { pct in
                     uploadNote = boardString("正在上传… %d%%", pct)
-                }
-                if kind == "voice" || kind == "file" {
-                    SentLocalArchive.recordFile(kind: kind, target: source.label, filename: filename, sourceURL: fileURL, duration: duration, caption: captionText)
                 }
                 if !captionText.isEmpty {
                     clearSentDraft(captionText, source: source)
@@ -5335,10 +5341,15 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             classrooms.removeAll { !ids.contains($0.id) || $0.source.token != session }
             // 只等待目标班首屏。其余授权班级保留入口和空摘要，由列表轮询补齐。
             let direct = noticeClose != nil && !routedNotice && initialDM == nil && ids.contains(initialRoom.base)
+            let cached = InboxLocalCache.load(for: room).classrooms
             for item in snapshot {
                 let source = item.source
                 if direct && source.base != initialRoom.base {
                     groups.append(ClassroomInbox(source: source, entries: nil, replies: nil, awaitingHistory: true))
+                    continue
+                }
+                if !item.stamp.isEmpty, let old = cached.first(where: { $0.id == source.base && $0.stamp == item.stamp }) {
+                    groups.append(ClassroomInbox(source: source, entries: old.entries, replies: old.replies, stamp: item.stamp))
                     continue
                 }
                 let entries = try? await board.inboxEntries(for: source, firstPage: true)
@@ -5574,25 +5585,32 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     private var ordered: [TeacherDMMessage] { messages.reversed() }
 
     private func markSeenAndRead() async {
-        guard let latestIn = messages.first(where: { !$0.outgoing })?.id else { return }
-        let key = TeacherDMPeer.cursorKey(origin: room.serverOrigin, peerID: peerID)
+        guard phase == .active, !Task.isCancelled, let latestIn = messages.first(where: { !$0.outgoing })?.id else { return }
+        let key = TeacherDMPeer.cursorKey(origin: room.serverOrigin, token: room.token, peerID: peerID)
         let defaults = UserDefaults.standard
         let seenKey = key + ".seen"
         let curSeen = defaults.string(forKey: seenKey).flatMap { Int64($0) } ?? 0
         if latestIn > curSeen { defaults.set(String(latestIn), forKey: seenKey) }
         let curAlert = defaults.string(forKey: key).flatMap { Int64($0) } ?? 0
         if latestIn > curAlert { defaults.set(String(latestIn), forKey: key) }
-        try? await board.dmMarkRead(for: room, peerID: peerID, upTo: latestIn)
-        onChanged()
+        if latestIn > (defaults.string(forKey: key + ".ack").flatMap { Int64($0) } ?? 0) {
+            do {
+                try await board.dmMarkRead(for: room, peerID: peerID, upTo: latestIn)
+                defaults.set(String(latestIn), forKey: key + ".ack")
+            } catch { /* 仍在前台时下一轮重试。 */ }
+        }
+        if latestIn > curSeen, !Task.isCancelled { onChanged() }
     }
 
     private func loadHistory() async {
         do {
             let list = try await board.dmHistory(for: room, peerID: peerID)
             guard !Task.isCancelled else { return }
-            messages = list
             loading = false
-            InboxLocalCache.saveDM(for: room, peerID: peerID, messages: list)
+            if messages != list {
+                messages = list
+                InboxLocalCache.saveDM(for: room, peerID: peerID, messages: list)
+            }
             await markSeenAndRead()
         } catch {
             if !Task.isCancelled {
@@ -5614,7 +5632,6 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
             defer { sending = false }
             do {
                 _ = try await board.dmSend(for: room, peerID: peerID, quoteSeq: q, nonce: nonce, text: body)
-                SentLocalArchive.recordText(target: peerName, text: body)
                 draft = ""
                 quoted = nil
                 status = ""
@@ -5644,9 +5661,6 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
                 try await board.dmUploadMedia(for: room, peerID: peerID, quoteSeq: q, kind: kind, filename: filename,
                                               duration: duration, fileURL: fileURL, fileSize: size, caption: cap) { pct in
                     uploadNote = boardString("正在上传 %d%%…", pct)
-                }
-                if kind == "voice" || kind == "file" {
-                    SentLocalArchive.recordFile(kind: kind, target: peerName, filename: filename, sourceURL: fileURL, duration: duration, caption: cap)
                 }
                 draft = ""
                 quoted = nil
@@ -6094,7 +6108,7 @@ private struct ChatFileShareSheet: UIViewControllerRepresentable {
     }
 }
 
-// 消息中心本地持久化缓存：按服务器与账号隔离保存班级对象、教师好友及聊天历史，打开时秒开本机记录。
+// 消息中心本地持久化缓存：按服务器与账号隔离保存班级对象、教师好友及聊天历史，先核验授权，再按摘要复用记录。
 private enum InboxLocalCache {
     struct CachedMedia: Codable {
         let id, kind, filename: String
@@ -6153,6 +6167,10 @@ private enum InboxLocalCache {
         let raw = (room.serverOrigin?.absoluteString ?? "") + "|" + room.token
         let digest = SHA256.hash(data: Data(raw.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
         return dir.appendingPathComponent("classboard-inbox-v2-\(digest).json")
+    }
+
+    static func clear(for room: Connection) {
+        if let url = fileURL(for: room) { try? FileManager.default.removeItem(at: url) }
     }
 
     private static func readSnapshot(for room: Connection) -> Snapshot {
@@ -6232,132 +6250,6 @@ private enum InboxLocalCache {
     }
 }
 
-// 本地发送记录存储：保存教师发送过的文字、语音与文件副本，可在设置中查看和手动删除。
-private enum SentLocalArchive {
-    struct Item: Codable, Identifiable {
-        let id, kind, target, text, filename, localFile: String
-        let time: Double
-        let size: Int64
-        let duration: Int
-    }
-
-    private static func dirURL() -> URL? {
-        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
-        let dir = docs.appendingPathComponent("SentArchive", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }
-
-    static func list() -> [Item] {
-        guard let dir = dirURL(), let data = try? Data(contentsOf: dir.appendingPathComponent("index.json")),
-              let items = try? JSONDecoder().decode([Item].self, from: data) else { return [] }
-        return items
-    }
-
-    private static func save(_ items: [Item]) {
-        guard let dir = dirURL() else { return }
-        var kept = items
-        while kept.count > 200 {
-            let dropped = kept.removeLast()
-            if !dropped.localFile.isEmpty { try? FileManager.default.removeItem(at: dir.appendingPathComponent(dropped.localFile)) }
-        }
-        if let data = try? JSONEncoder().encode(kept) {
-            try? data.write(to: dir.appendingPathComponent("index.json"), options: .atomic)
-        }
-    }
-
-    static func recordText(target: String, text: String) {
-        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
-        var items = list()
-        items.insert(Item(id: UUID().uuidString, kind: "text", target: target, text: clean, filename: "",
-                          localFile: "", time: Date().timeIntervalSince1970, size: Int64(clean.utf8.count), duration: 0), at: 0)
-        save(items)
-    }
-
-    static func recordFile(kind: String, target: String, filename: String, sourceURL: URL, duration: Int, caption: String) {
-        guard let dir = dirURL() else { return }
-        let id = UUID().uuidString
-        let safe = filename.isEmpty ? (kind == "voice" ? "voice.wav" : "file.bin") : filename.replacingOccurrences(of: "/", with: "_")
-        let localName = "\(id)_\(safe)"
-        let dest = dir.appendingPathComponent(localName)
-        guard (try? FileManager.default.copyItem(at: sourceURL, to: dest)) != nil else { return }
-        let sz = ((try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value) ?? 0
-        var items = list()
-        items.insert(Item(id: id, kind: kind, target: target, text: caption.trimmingCharacters(in: .whitespacesAndNewlines),
-                          filename: safe, localFile: localName, time: Date().timeIntervalSince1970, size: sz, duration: duration), at: 0)
-        save(items)
-    }
-
-    static func delete(id: String) {
-        guard let dir = dirURL() else { return }
-        var items = list()
-        if let idx = items.firstIndex(where: { $0.id == id }) {
-            let removed = items.remove(at: idx)
-            if !removed.localFile.isEmpty { try? FileManager.default.removeItem(at: dir.appendingPathComponent(removed.localFile)) }
-            save(items)
-        }
-    }
-
-    static func clearAll() {
-        guard let dir = dirURL() else { return }
-        for it in list() where !it.localFile.isEmpty {
-            try? FileManager.default.removeItem(at: dir.appendingPathComponent(it.localFile))
-        }
-        save([])
-    }
-}
-
-@MainActor private struct SentArchiveView: View {
-    @State private var items: [SentLocalArchive.Item] = []
-    @State private var confirmClear = false
-
-    var body: some View {
-        List {
-            if items.isEmpty {
-                Text(boardString("暂无本地发送记录")).foregroundStyle(.secondary)
-            } else {
-                ForEach(items) { item in
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(item.target).font(.subheadline.weight(.semibold))
-                            Spacer()
-                            Text(Date(timeIntervalSince1970: item.time).formatted(date: .abbreviated, time: .shortened))
-                                .font(.caption2).foregroundStyle(.secondary)
-                        }
-                        let tag = item.kind == "voice" ? boardString("[语音 %d秒]", item.duration)
-                            : (item.kind == "file" ? "[文件] " + item.filename : "")
-                        let bodyText = [tag, item.text].filter { !$0.isEmpty }.joined(separator: " ")
-                        Text(bodyText).font(.body).lineLimit(3)
-                    }
-                    .swipeActions {
-                        Button(role: .destructive) {
-                            SentLocalArchive.delete(id: item.id)
-                            items = SentLocalArchive.list()
-                        } label: { Label(boardString("删除"), systemImage: "trash") }
-                    }
-                }
-            }
-        }
-        .navigationTitle(boardString("本地发送记录"))
-        .toolbar {
-            if !items.isEmpty {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button(boardString("全部清空"), role: .destructive) { confirmClear = true }
-                }
-            }
-        }
-        .alert(boardString("清空全部本地发送记录？"), isPresented: $confirmClear) {
-            Button(boardString("清空"), role: .destructive) {
-                SentLocalArchive.clearAll()
-                items = []
-            }
-            Button(boardString("取消"), role: .cancel) {}
-        }
-        .onAppear { items = SentLocalArchive.list() }
-    }
-}
-
 @MainActor private struct TeacherDMNotice: View {
     @AppStorage("appearance.family") private var boardFamily = BoardColorFamily.ocean
     @ObservedObject var board: BoardControl
@@ -6422,7 +6314,7 @@ private enum SentLocalArchive {
             board.inboxNoticeVisible = false
             // 弹窗关闭后同步推进教师私聊已读游标，避免消息中心重复显示红点。
             if let maxSeq = messages.map(\.id).max() {
-                let seenKey = TeacherDMPeer.cursorKey(origin: source.serverOrigin, peerID: peerID) + ".seen"
+                let seenKey = TeacherDMPeer.cursorKey(origin: source.serverOrigin, token: source.token, peerID: peerID) + ".seen"
                 let defaults = UserDefaults.standard
                 let cur = defaults.string(forKey: seenKey).flatMap { Int64($0) } ?? 0
                 if maxSeq > cur { defaults.set(String(maxSeq), forKey: seenKey) }
@@ -7829,7 +7721,7 @@ private struct BoardHelp: View {
                 // 同步检查教师之间的私聊新消息。
                 if let dHeads = try? await board.dmHeads(for: source), !Task.isCancelled {
                     for item in dHeads {
-                        let dKey = TeacherDMPeer.cursorKey(origin: source.serverOrigin, peerID: item.peerID)
+                        let dKey = TeacherDMPeer.cursorKey(origin: source.serverOrigin, token: source.token, peerID: item.peerID)
                         let prev = defaults.string(forKey: dKey).flatMap { Int64($0) }
                         guard let prev, item.latestInSeq > prev else {
                             if prev != item.latestInSeq { defaults.set(String(item.latestInSeq), forKey: dKey) }
